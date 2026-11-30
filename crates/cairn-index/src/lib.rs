@@ -501,7 +501,12 @@ impl Db {
             // Non-fatal on read-only mounts / CI environments; log and continue.
             tracing::warn!("chmod 0600 on {path} failed: {e}");
         }
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=15000;")?;
+        // P2 #29h: honor the tuned busy timeout on the first connection too
+        // (the customizer applies it on every acquire); 15000 stays the default.
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode=WAL; PRAGMA busy_timeout={};",
+            tuning.busy_timeout_ms
+        ))?;
         // schema version tracking via PRAGMA user_version. Bump the
         // version constant when the schema changes; migration logic goes here.
         const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -516,6 +521,37 @@ impl Db {
         }
         if existing_version < CURRENT_SCHEMA_VERSION {
             conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION}"))?;
+        }
+        // P1 #10/#16 additive-column migration: pre-existing archives get the
+        // new columns on first open; fresh archives already have them from
+        // CREATE TABLE. pragma_table_info detection keeps this idempotent and
+        // order-independent. user_version stays 1: nothing an older reader
+        // depends on changes.
+        // SAFETY: the column names/types interpolated below are compile-time
+        // constants, never user input.
+        let inodes_table_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='inodes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if inodes_table_exists == 1 {
+            for (col, decl) in [
+                ("digest_status", "INTEGER NOT NULL DEFAULT 0"),
+                ("struct_digest", "BLOB DEFAULT NULL"),
+            ] {
+                let has: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM pragma_table_info('inodes') WHERE name = ?1",
+                        rusqlite::params![col],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if has == 0 {
+                    conn.execute_batch(&format!("ALTER TABLE inodes ADD COLUMN {col} {decl}"))?;
+                }
+            }
         }
         conn.execute_batch(
             "
@@ -532,7 +568,9 @@ impl Db {
                 inline_data BLOB DEFAULT NULL,
                 ctime_sec INTEGER NOT NULL DEFAULT 0,
                 ctime_nsec INTEGER NOT NULL DEFAULT 0,
-                file_digest BLOB DEFAULT NULL
+                file_digest BLOB DEFAULT NULL,
+                digest_status INTEGER NOT NULL DEFAULT 0,
+                struct_digest BLOB DEFAULT NULL
             );
 
             CREATE TABLE IF NOT EXISTS dentries (
@@ -581,6 +619,13 @@ impl Db {
                 last_accessed INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
             );
+
+            -- P2 #29a: every dedup lookup filters on plaintext_hash
+            -- (SELECT ... FROM chunk_index WHERE plaintext_hash = ?1). Without
+            -- this index each chunk write full-scans chunk_index. Idempotent
+            -- for pre-existing DBs, so user_version is not bumped.
+            CREATE INDEX IF NOT EXISTS idx_chunk_index_phash
+                ON chunk_index(plaintext_hash);
 
             CREATE TABLE IF NOT EXISTS extended_attrs (
                 inode INTEGER NOT NULL,
@@ -815,6 +860,7 @@ impl Db {
                 rusqlite::params![data, ino],
             )?;
         }
+        Self::rebind_layout(&conn, ino)?;
         Ok(())
     }
 
@@ -841,6 +887,7 @@ impl Db {
                 rusqlite::params![data, ino],
             )?;
         }
+        Self::rebind_layout(&tx, ino)?;
         tx.commit()?;
         Ok(())
     }
@@ -874,6 +921,7 @@ impl Db {
             "UPDATE inodes SET size = ?2 WHERE id = ?1",
             rusqlite::params![ino, new_size as i64],
         )?;
+        Self::rebind_layout(&tx, ino)?;
         tx.commit()?;
         Ok(())
     }
@@ -921,6 +969,7 @@ impl Db {
              ctime_nsec = 0 WHERE id = ?1",
             rusqlite::params![ino, new_size as i64],
         )?;
+        Self::rebind_layout(&tx, ino)?;
         tx.commit()?;
         Ok(())
     }
@@ -957,9 +1006,10 @@ impl Db {
             rusqlite::params![ino, size as i64],
         )?;
         tx.execute(
-            "UPDATE inodes SET file_digest = ?2 WHERE id = ?1",
+            "UPDATE inodes SET file_digest = ?2, digest_status = 1 WHERE id = ?1",
             rusqlite::params![ino, digest.as_slice()],
         )?;
+        Self::rebind_struct_only(&tx, ino)?;
         tx.commit()?;
         Ok(())
     }
@@ -1325,6 +1375,7 @@ impl Db {
                 ])?;
             }
         }
+        Self::rebind_layout(&tx, inode)?;
         tx.commit()?;
         Ok(())
     }
@@ -1402,15 +1453,23 @@ impl Db {
 
     pub fn get_orphaned_chunks(&self, grace_period_hours: u64) -> Result<Vec<String>> {
         let conn = self.pool.get()?;
+        // NOT EXISTS form is equivalent to the old LEFT JOIN ... IS NULL:
+        // a chunk_index row has no file_chunks row iff NOT EXISTS below. The
+        // grace comparison and upload_queue pin are unchanged (identical
+        // semantics). object_id is TEXT NOT NULL in file_chunks, so no NULL
+        // matching drift vs the old IS NULL predicate.
         let mut stmt = conn.prepare(
             "SELECT c.object_id 
              FROM chunk_index c 
-             LEFT JOIN file_chunks f ON c.object_id = f.object_id 
-             WHERE f.object_id IS NULL 
-               AND (strftime('%s', 'now') - c.created_at) > ?1
-               AND c.object_id NOT IN (SELECT hash_key FROM upload_queue)",
+             WHERE NOT EXISTS (SELECT 1 FROM file_chunks f WHERE f.object_id = c.object_id) 
+               AND c.object_id NOT IN (SELECT hash_key FROM upload_queue) 
+               AND (strftime('%s', 'now') - c.created_at) > ?1",
         )?;
-        let rows = stmt.query_map([grace_period_hours * 3600], |row| row.get(0))?;
+        // P2 #22: u64 hours * 3600 can overflow (debug panic / release wrap).
+        let grace_secs = grace_period_hours
+            .checked_mul(3600)
+            .ok_or_else(|| anyhow::anyhow!("grace period too large"))?;
+        let rows = stmt.query_map([grace_secs], |row| row.get(0))?;
         let mut res = Vec::new();
         for r in rows {
             res.push(r?);
@@ -1949,6 +2008,18 @@ impl Db {
         Ok(n as u64)
     }
 
+    /// Total chunk REFERENCES in the live tree (every `file_chunks` row,
+    /// duplicates included): how many chunk slots the current files occupy.
+    /// `total_chunks` counts chunk_index ROWS (distinct stored objects plus
+    /// not-yet-collected orphans) — using it as the status "(out of N)"
+    /// denominator made dedup invisible ("N (out of N)"). The status line
+    /// needs references to show the dedup fact (display fix 2026-11-29).
+    pub fn total_chunk_references(&self) -> Result<u64> {
+        let conn = self.pool.get()?;
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM file_chunks", [], |r| r.get(0))?;
+        Ok(n as u64)
+    }
+
     pub fn total_physical_bytes(&self) -> Result<u64> {
         let conn = self.pool.get()?;
         // Deduplicated storage: sum plain_len over DISTINCT object_ids, so a chunk
@@ -2432,10 +2503,16 @@ impl Db {
     }
 
     pub fn update_inode_size(&self, id: u64, size: u64) -> Result<()> {
-        self.pool.get()?.execute(
+        let conn = self.pool.get()?;
+        conn.execute(
             "UPDATE inodes SET size = ?1 WHERE id = ?2",
             rusqlite::params![size, id],
         )?;
+        // Size is part of the layout binding (and of the H09 size binding),
+        // so a bare size change demotes the content digest to pending and
+        // rebinds the structure — the fallocate-grow window (P1 #17) becomes
+        // an explicit, visible pending state instead of a silent None.
+        Self::rebind_layout(&conn, id)?;
         Ok(())
     }
 
@@ -2443,10 +2520,176 @@ impl Db {
     /// a later restore can prove the reconstructed bytes, order and size.
     pub fn set_file_digest(&self, id: u64, digest: &[u8; 32]) -> Result<()> {
         self.pool.get()?.execute(
-            "UPDATE inodes SET file_digest = ?1 WHERE id = ?2",
+            "UPDATE inodes SET file_digest = ?1, digest_status = 1 WHERE id = ?2",
             rusqlite::params![digest.as_slice(), id],
         )?;
         Ok(())
+    }
+
+    // ── P1 #10: key-independent LAYOUT binding ──────────────────────────
+    // The H09 content digest is blind to a deleted file_chunks row over
+    // former zeros: `file_digest_from_spans` re-hashes the gap as zeros and
+    // the digest matches (fleet review ISTA#41). The struct digest binds the
+    // exact stored layout instead — size, inline blob, and every
+    // (object_id, offset, plain_len, comp_type) row — and needs no key to
+    // recompute. Every layout mutator rebinds it IN THE SAME TRANSACTION, so
+    // a stale binding is impossible by construction.
+    //
+    // ── P1 #16: digest_status lifecycle ─────────────────────────────────
+    // 0 = never bound (legacy / never finalized), 1 = digest describes the
+    // current bytes, 2 = PENDING: content mutated where no recompute was
+    // possible (pub-key-only grow/punch/non-contig) — verify reports the file
+    // as structure-verified but content-unbound instead of trusting a stale
+    // digest or binding nothing silently.
+    fn struct_digest_value(c: &rusqlite::Connection, ino: u64) -> rusqlite::Result<Option<Vec<u8>>> {
+        let row = match c.query_row(
+            "SELECT size, inline_data FROM inodes WHERE id = ?1",
+            rusqlite::params![ino],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e),
+        };
+        let Some((size, inline)) = row else { return Ok(None) };
+        let mut h = blake3::Hasher::new();
+        h.update(b"CAIRN-STRUCT-V1");
+        h.update(&size.to_le_bytes());
+        if let Some(blob) = &inline {
+            h.update(b"I");
+            h.update(&(blob.len() as i64).to_le_bytes());
+            h.update(blake3::hash(blob).as_bytes());
+        }
+        let mut stmt = c.prepare(
+            "SELECT object_id, offset, plain_len, comp_type FROM file_chunks \
+             WHERE inode = ?1 ORDER BY offset ASC",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![ino])?;
+        while let Some(r) = rows.next()? {
+            let oid: String = r.get(0)?;
+            let off: i64 = r.get(1)?;
+            let plen: i64 = r.get(2)?;
+            let ct: i64 = r.get(3)?;
+            h.update(b"C");
+            h.update(oid.as_bytes());
+            h.update(&[0u8]);
+            h.update(&off.to_le_bytes());
+            h.update(&plen.to_le_bytes());
+            h.update(&ct.to_le_bytes());
+        }
+        Ok(Some(h.finalize().as_bytes().to_vec()))
+    }
+
+    /// Rebind the layout digest and demote the content digest to pending.
+    fn rebind_layout(c: &rusqlite::Connection, ino: u64) -> rusqlite::Result<()> {
+        if let Some(d) = Self::struct_digest_value(c, ino)? {
+            c.execute(
+                "UPDATE inodes SET struct_digest = ?2, file_digest = NULL, digest_status = 2 \
+                 WHERE id = ?1",
+                rusqlite::params![ino, d],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Structure-binding-only variant for paths that also publish a fresh
+    /// content digest inside the same transaction (set_inline_file).
+    fn rebind_struct_only(c: &rusqlite::Connection, ino: u64) -> rusqlite::Result<()> {
+        if let Some(d) = Self::struct_digest_value(c, ino)? {
+            c.execute(
+                "UPDATE inodes SET struct_digest = ?2 WHERE id = ?1",
+                rusqlite::params![ino, d],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Recompute the struct digest from the CURRENT stored layout (no write).
+    pub fn compute_struct_digest(&self, id: u64) -> Result<Option<[u8; 32]>> {
+        let conn = self.pool.get()?;
+        let v = Self::struct_digest_value(&conn, id)?;
+        Ok(v.map(|b| {
+            let mut o = [0u8; 32];
+            o.copy_from_slice(&b);
+            o
+        }))
+    }
+
+    /// Stored struct digest, if the file was ever layout-bound.
+    pub fn get_struct_digest(&self, id: u64) -> Result<Option<[u8; 32]>> {
+        let conn = self.pool.get()?;
+        let res = conn.query_row(
+            "SELECT struct_digest FROM inodes WHERE id = ?1",
+            rusqlite::params![id],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        );
+        match res {
+            Ok(Some(bytes)) if bytes.len() == 32 => {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&bytes);
+                Ok(Some(out))
+            }
+            Ok(_) => Ok(None),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn get_digest_status(&self, id: u64) -> Result<u8> {
+        let conn = self.pool.get()?;
+        let v: i64 = conn
+            .query_row(
+                "SELECT digest_status FROM inodes WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(v as u8)
+    }
+
+    /// Explicitly demote the content digest to pending (drops the stored
+    /// digest: keeping a stale one is exactly the #16 footgun).
+    pub fn mark_digest_pending(&self, id: u64) -> Result<()> {
+        self.pool.get()?.execute(
+            "UPDATE inodes SET file_digest = NULL, digest_status = 2 WHERE id = ?1",
+            rusqlite::params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Regular files whose content digest is pending (verify reports them as
+    /// content-unbound; `verify --require-verified` fails on them).
+    pub fn list_digest_pending(&self) -> Result<Vec<u64>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM inodes WHERE digest_status = 2 AND (mode & 61440) = 32768",
+        )?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<u64>>>()?;
+        Ok(ids)
+    }
+
+    /// `verify --repair-index` backend (P1 #10): backfill struct digests for
+    /// files written by older cairn (never bound). Binds the CURRENT layout;
+    /// run it while the archive is known good.
+    pub fn rebind_all_struct_digests(&self) -> Result<usize> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        let ids: Vec<u64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM inodes WHERE (mode & 61440) = 32768",
+            )?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<u64>>>()?
+        };
+        let mut n = 0usize;
+        for id in ids {
+            Self::rebind_struct_only(&tx, id)?;
+            n += 1;
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     /// H09: read the stored whole-file digest; `None` when the file was never
@@ -2475,13 +2718,15 @@ impl Db {
     /// `update_inode_size` + (nothing for mtime), which left mtime at
     /// inode-creation time forever.
     pub fn update_inode_size_and_bump_time(&self, id: u64, size: u64) -> Result<()> {
-        self.pool.get()?.execute(
+        let conn = self.pool.get()?;
+        conn.execute(
             "UPDATE inodes SET size = ?1, \
              mtime_sec = strftime('%s','now'), mtime_nsec = 0, \
              ctime_sec = strftime('%s','now'), ctime_nsec = 0 \
              WHERE id = ?2",
             rusqlite::params![size, id],
         )?;
+        Self::rebind_layout(&conn, id)?;
         Ok(())
     }
 
@@ -2504,6 +2749,7 @@ impl Db {
             "DELETE FROM file_chunks WHERE inode = ?1 AND offset >= ?2 AND offset < ?3",
             rusqlite::params![inode, start, end],
         )?;
+        Self::rebind_layout(&conn, inode)?;
         Ok(())
     }
 
@@ -2741,7 +2987,13 @@ impl Db {
             rusqlite::params![root],
         )?;
         tx.execute(
-            "DELETE FROM file_chunks WHERE inode IN (SELECT id FROM _descendants)",
+            // Only dentries UNDER the deleted subtree. A dentry whose parent is
+            // OUTSIDE the subtree is an external hardlink (or, on corrupt
+            // archives, an external alias of a directory) — deleting it here
+            // silently erased every name outside the tree AND, combined with
+            // the chunk/inode deletes below, destroyed the shared content
+            // (fleet review 2026-11-29, P0 #1).
+            "DELETE FROM dentries WHERE parent_inode IN (SELECT id FROM _descendants)",
             [],
         )?;
         tx.execute(
@@ -2749,19 +3001,31 @@ impl Db {
             [],
         )?;
         tx.execute(
-            "DELETE FROM dentries WHERE parent_inode IN (SELECT id FROM _descendants)
-                OR inode_id IN (SELECT id FROM _descendants)",
-            [],
-        )?;
-        tx.execute(
-            "DELETE FROM inodes WHERE id IN (SELECT id FROM _descendants)",
-            [],
-        )?;
-        // clear markers for the whole deleted subtree.
-        tx.execute(
             "DELETE FROM incomplete_files WHERE inode IN (SELECT id FROM _descendants)",
             [],
         )?;
+        // Descendant inodes that still have a dentry OUTSIDE the deleted subtree
+        // (hardlinks): drop exactly one link, like unlink does. Their chunks and
+        // xattrs must survive — the surviving name still reads them.
+        tx.execute(
+            "UPDATE inodes SET nlink = nlink - 1
+             WHERE id IN (SELECT id FROM _descendants)
+               AND id IN (SELECT inode_id FROM dentries)",
+            [],
+        )?;
+        // Only inodes that ended up with no dentry at all are really deleted;
+        // delete_inode_internal drops their chunks/xattrs/markers.
+        let orphaned: Vec<u64> = tx
+            .prepare(
+                "SELECT id FROM _descendants
+                 WHERE id NOT IN (SELECT inode_id FROM dentries)
+                 ORDER BY id",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in orphaned {
+            Self::delete_inode_internal(tx, id)?;
+        }
         tx.execute("DROP TABLE IF EXISTS _descendants", [])?;
         Ok(())
     }
@@ -3051,7 +3315,9 @@ impl Db {
 }
 
 impl Db {
-    #[cfg(test)]
+    // P2 #26: promoted out of #[cfg(test)] so a failed symlink inline-write in
+    // cairn-core can roll back the just-created inode (delete_dentry already
+    // existed as a production helper).
     pub fn delete_inode(&self, id: u64) -> anyhow::Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;

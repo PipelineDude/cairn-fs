@@ -63,6 +63,7 @@ async fn setup_engine() -> (CairnEngine, TempDir, opendal::Operator) {
         last_index_hash: Default::default(),
         no_comp_ext: vec!["jpg".to_string(), "zip".to_string()],
         write_locks: DashMap::new(),
+        open_files: std::sync::Arc::new(dashmap::DashMap::new()),
         decrypted_chunk_cache: Arc::new(Mutex::new(LruCache::new(
             std::num::NonZeroUsize::new(100).unwrap(),
         ))),

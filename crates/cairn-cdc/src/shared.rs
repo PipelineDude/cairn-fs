@@ -43,6 +43,10 @@ pub struct SharedChunkOutcome {
     pub dedup_hit: bool,
     /// The shared record (published winner) for index/read wiring.
     pub record: cairn_store::shared_dedup::SharedDedupRecord,
+    /// The sealed chunk-key record re-wrapped with THIS archive's key
+    /// (P0 #3 fix): lets the archive read the chunk through the archive-key
+    /// path if the domain path later fails (domain secret lost/rotated).
+    pub archive_wrapped_key: Option<Vec<u8>>,
 }
 
 /// Publish (or adopt) a chunk under the domain namespace.
@@ -118,8 +122,15 @@ pub async fn publish_shared_chunk(
                 &content_id,
                 &cfg.holder_id,
             )?;
+            // P0 #3: re-wrap the winner's sealed record with OUR archive key
+            // (we hold the record plaintext via the domain unwrap above, so this
+            // works without the publisher's key).
+            let awb = crypto
+                .rewrap_sealed_record_with_archive_key(existing_key.as_ref())
+                .ok();
             let meta = &existing.sealed_meta;
             return Ok(SharedChunkOutcome {
+                archive_wrapped_key: awb,
                 object_id: existing.object_id.clone(),
                 comp_type: meta.comp_type,
                 cipher_algo: meta.cipher_algo.clone(),
@@ -230,8 +241,13 @@ pub async fn publish_shared_chunk(
         &cfg.holder_id,
     )?;
 
+    // P0 #3: archive-key re-wrap of the winner's record (see above).
+    let awb_final = crypto
+        .rewrap_sealed_record_with_archive_key(winner_key.as_ref())
+        .ok();
     let meta = &published.sealed_meta;
     Ok(SharedChunkOutcome {
+        archive_wrapped_key: awb_final,
         object_id: published.object_id.clone(),
         comp_type: meta.comp_type,
         cipher_algo: meta.cipher_algo.clone(),

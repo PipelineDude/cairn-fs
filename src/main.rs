@@ -980,8 +980,11 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
         /// Also drop holder links untouched for N days — for archives that
-        /// were destroyed WITHOUT `destroy`. DANGEROUS for idle-but-live
-        /// archives: an archive that has not backed up in N days looks stale.
+        /// were destroyed WITHOUT `destroy`. Two-phase and heartbeat-aware:
+        /// every open and shared-gc run refreshes a per-archive heartbeat,
+        /// so an idle-but-LIVE archive is not stale; a link older than N
+        /// days is only MARKED stale (it keeps pinning its content) and is
+        /// dropped only past 2N days with no heartbeat and no touch.
         #[arg(long)]
         reclaim_stale_holders_days: Option<u64>,
         /// Drop every holder link named HOLDER_ID (the random per-archive id
@@ -1033,6 +1036,16 @@ enum Commands {
         /// Fail if the archive has fewer than N regular files (ops completeness check).
         #[arg(long)]
         expect_min_files: Option<u64>,
+        /// Fail if any file's CONTENT digest binding is pending (written or
+        /// resized on a public-key-only host): structure+presence are still
+        /// verified, byte-level proof is not.
+        #[arg(long)]
+        require_verified: bool,
+        /// Backfill the key-independent structure binding for files written by
+        /// older cairn versions (pre-dates the layout binding). Run while the
+        /// archive is known-good.
+        #[arg(long)]
+        repair_index: bool,
     },
     /// Mount archive as a FUSE filesystem
     Mount {
@@ -1383,7 +1396,12 @@ async fn main() -> Result<()> {
         Some("error" | "ERROR") => tracing::Level::ERROR,
         _ => tracing::Level::INFO,
     };
-    tracing_subscriber::fmt().with_max_level(level).init();
+    // P2 #25: logs go to stderr so stdout stays machine-readable for
+    // `cairn <db> --json ... | jq` (WARN/INFO previously polluted stdout).
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_writer(std::io::stderr)
+        .init();
 
     // #7: Resolve password from --password, --password-file, or CAIRN_PASSWORD env.
     let password = match (args.password.clone(), &args.password_file) {
@@ -1436,6 +1454,12 @@ async fn main() -> Result<()> {
             .write(true)
             .mode(0o600)
             .open(&lock_path)?;
+        // P2 #25: scrub / shared-gc / shared-dedup destroy all mutate the
+        // archive (repair chunks / reclaim domain content / drop pins), so they
+        // must hold the EXCL lock too — two concurrent gc/scrub/destroy would
+        // otherwise race. (Gc/Backup/... already did.) flock on a fresh fd from
+        // the same process is idempotent, and none of these re-enters from
+        // Mount, so the LOCK_NB try-lock below reports a real conflict.
         let exclusive = matches!(
             &args.command,
             Commands::Init { .. }
@@ -1443,6 +1467,9 @@ async fn main() -> Result<()> {
                 | Commands::Push { .. }
                 | Commands::Pull
                 | Commands::Gc { .. }
+                | Commands::SharedGc { .. }
+                | Commands::DestroyShared { .. }
+                | Commands::Scrub { .. }
                 | Commands::Backup { .. }
                 | Commands::IndexBackup { .. }
                 | Commands::Daemon { .. }
@@ -1688,7 +1715,12 @@ async fn main() -> Result<()> {
             // SQLCipher index is plaintext (stock-sqlite3-readable metadata); a
             // forgotten CAIRN_PASSWORD must ERROR, not silently ship cleartext.
             // The loud warning stays for the explicit opt-in path.
-            if password.is_none() && !*allow_plaintext_index && !throwaway_kdf {
+            // P2 #25: a low CAIRN_KDF_ITER only waives the weak-password gate
+            // below, never the password requirement — a passwordless archive is
+            // still plaintext-metadata and must refuse (or explicit
+            // --allow-plaintext-index). throwaway_kdf is kept only in the
+            // weak-password gate.
+            if password.is_none() && !*allow_plaintext_index {
                 anyhow::bail!(
                     "Refusing to create an UNENCRYPTED archive: no password given \
                      (--password / --password-file / CAIRN_PASSWORD). The metadata index \
@@ -2612,15 +2644,20 @@ async fn main() -> Result<()> {
         _ => {}
     }
 
-    let rate_limiter = current_upload_speed.map(|limit| {
-        std::sync::Arc::new(
-            leaky_bucket::RateLimiter::builder()
-                .max(limit * 1024 * 1024)
-                .refill(limit * 1024 * 1024)
-                .interval(std::time::Duration::from_secs(1))
-                .build(),
-        )
-    });
+    // P2 #25: a rate limit of 0 MB/s is not a real ceiling — leaky-bucket with
+    // capacity 0 never refills a token, so acquire() would wait forever and
+    // hang the whole backup/daemon. Treat 0 as "unlimited" and skip the limiter.
+    let rate_limiter = current_upload_speed
+        .filter(|limit| *limit > 0)
+        .map(|limit| {
+            std::sync::Arc::new(
+                leaky_bucket::RateLimiter::builder()
+                    .max(limit * 1024 * 1024)
+                    .refill(limit * 1024 * 1024)
+                    .interval(std::time::Duration::from_secs(1))
+                    .build(),
+            )
+        });
 
     let chunk_store: std::sync::Arc<dyn cairn_store::ChunkStore> = std::sync::Arc::new(
         cairn_store::CairnStore::new(cache_dir_base.clone(), operators.clone(), rate_limiter),
@@ -2676,6 +2713,7 @@ async fn main() -> Result<()> {
         no_comp_ext,
         write_buffers: std::sync::Arc::new(dashmap::DashMap::new()),
         write_locks: dashmap::DashMap::new(),
+        open_files: std::sync::Arc::new(dashmap::DashMap::new()),
         decrypted_chunk_cache: std::sync::Arc::new(tokio::sync::Mutex::new(lru::LruCache::new(
             CHUNK_CACHE_CAP,
         ))),
@@ -2969,6 +3007,12 @@ async fn main() -> Result<()> {
                 tracing::warn!("status: total_chunks failed: {e}");
                 0
             });
+            // Denominator for the dedup display: live-tree chunk references
+            // (two files sharing a chunk count as two references).
+            let chunk_refs = db.total_chunk_references().unwrap_or_else(|e| {
+                tracing::warn!("status: total_chunk_references failed: {e}");
+                0
+            });
             let physical_bytes = db.total_physical_bytes().unwrap_or_else(|e| {
                 tracing::warn!("status: total_physical_bytes failed: {e}");
                 0
@@ -3031,6 +3075,7 @@ async fn main() -> Result<()> {
                     inodes: u64,
                     total_chunks: u64,
                     unique_chunks: usize,
+                    chunk_references: u64,
                     dedup_ratio: f64,
                     snapshots: Vec<SnapshotStat>,
                     upload_pending: u64,
@@ -3055,6 +3100,7 @@ async fn main() -> Result<()> {
                     inodes,
                     total_chunks: chunks,
                     unique_chunks,
+                    chunk_references: chunk_refs,
                     dedup_ratio,
                     snapshots: snaps,
                     upload_pending: pending,
@@ -3077,7 +3123,9 @@ async fn main() -> Result<()> {
             println!("--- Content & Storage ---");
             println!("  Files/Inodes:         {inodes}");
             println!("  Logical size (raw):   {logical_bytes} bytes");
-            println!("  Unique data chunks:   {unique_chunks} (out of {chunks} total)");
+            println!(
+                "  Unique data chunks:   {unique_chunks} (out of {chunk_refs} live-tree references)"
+            );
             println!("  Physical size (dedup):{physical_bytes} bytes");
             println!("  Local cache size:     {cache_bytes} bytes");
             println!("  Dedup scope:          {dedup_scope}");
@@ -3215,7 +3263,15 @@ async fn main() -> Result<()> {
                     anyhow::bail!("Snapshot #{id} not found (see `snapshot ls`)");
                 }
                 let deleted = db.delete_snapshot(*id)?;
-                debug_assert!(deleted.is_some(), "existence checked above");
+                // Pattern gate P-008: runtime check, not debug_assert. The
+                // existence probe above can race with a concurrent `snapshot rm`
+                // on another host; report instead of silently no-op-ing.
+                if deleted.is_none() {
+                    anyhow::bail!(
+                        "Snapshot #{id} vanished between lookup and delete \
+                         (concurrent change?)"
+                    );
+                }
             }
             SnapshotCommands::Rollback {
                 id,
@@ -3416,17 +3472,27 @@ async fn main() -> Result<()> {
 
                 // Restore both snapshots to temp files
                 let archive_dir = archive_parent_dir(&args.archive);
-                let tmp_from = random_temp_path(&archive_dir, "diff_from.tmp");
-                let tmp_to = random_temp_path(&archive_dir, "diff_to.tmp");
-                for p in [&tmp_from, &tmp_to] {
-                    safe_remove_for_overwrite(p)?;
-                }
-                db.restore_snapshot_to(*from, &tmp_from)?;
-                db.restore_snapshot_to(*to, &tmp_to)?;
+                // P2 #25: RAII temp files — on a panic/crash mid-restore the main
+                // .tmp file is auto-deleted (was a manual std::fs::remove_file
+                // below that leaked on crash). Prefix keeps the name unpredictable
+                // (matching the old OsRng-entropy behaviour); sidecars still get
+                // removed explicitly below.
+                let tmp_from = tempfile::Builder::new()
+                    .prefix("diff_from.tmp")
+                    .make_in(&archive_dir, |_p| Ok(()))?; /* P2 #25: RAII — auto-deletes on drop */
+                let tmp_to = tempfile::Builder::new()
+                    .prefix("diff_to.tmp")
+                    .make_in(&archive_dir, |_p| Ok(()))?; /* P2 #25: RAII — auto-deletes on drop */
+                let _ = std::fs::OpenOptions::new()
+                    .write(true).truncate(true).open(tmp_from.path().to_str().expect("utf8 path"));
+                let _ = std::fs::OpenOptions::new()
+                    .write(true).truncate(true).open(tmp_to.path().to_str().expect("utf8 path"));
+                db.restore_snapshot_to(*from, tmp_from.path().to_str().expect("utf8 path"))?;
+                db.restore_snapshot_to(*to, tmp_to.path().to_str().expect("utf8 path"))?;
 
                 // Open both databases and walk their trees
                 let db_from = cairn_index::Db::new_with_tuning(
-                    &tmp_from,
+                    tmp_from.path().to_str().expect("utf8 path"),
                     password.as_ref(),
                     &cairn_index::DbTuning {
                         max_connections: 2,
@@ -3440,7 +3506,7 @@ async fn main() -> Result<()> {
                     },
                 )?;
                 let db_to = cairn_index::Db::new_with_tuning(
-                    &tmp_to,
+                    tmp_to.path().to_str().expect("utf8 path"),
                     password.as_ref(),
                     &cairn_index::DbTuning {
                         max_connections: 2,
@@ -3585,11 +3651,10 @@ async fn main() -> Result<()> {
                     );
                 }
 
-                // Clean up temp files
-                let _ = std::fs::remove_file(&tmp_from);
-                remove_db_files(&tmp_from, false);
-                let _ = std::fs::remove_file(&tmp_to);
-                remove_db_files(&tmp_to, false);
+                // P2 #25: TempPath (above) auto-deletes the main .tmp on drop;
+                // only the -wal/-shm sidecars need explicit removal here.
+                remove_db_files(tmp_from.path().to_str().expect("utf8 path"), false);
+                remove_db_files(tmp_to.path().to_str().expect("utf8 path"), false);
             }
             SnapshotCommands::Export { id, dest } => {
                 require_master_key(&db, &args.priv_key, "snapshot export")?;
@@ -3650,12 +3715,11 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string(&deleted)?);
             }
             SnapshotCommands::Protect { id, off } => {
-                if *off {
-                    require_master_key(&db, &args.priv_key, "snapshot protect --off")?;
-                }
+                require_master_key(&db, &args.priv_key, "snapshot protect/unprotect")?;
                 db.set_snapshot_control(*id, Some(!*off), None)?;
             }
             SnapshotCommands::Tags { id, tags_json } => {
+                require_master_key(&db, &args.priv_key, "snapshot tags")?;
                 let _: Vec<String> = serde_json::from_str(tags_json)?;
                 db.set_snapshot_control(*id, None, Some(tags_json))?;
             }
@@ -3724,35 +3788,57 @@ async fn main() -> Result<()> {
                     println!("shared-gc[{domain_id}]: dropped {dropped} link(s) of holder {hid}");
                 }
             }
+            // P1 #11: this archive is alive RIGHT NOW — refresh its domain
+            // heartbeat before judging any ages, so its own holder links are
+            // never penalised for idleness.
+            if let Ok(Some(hid)) = db.get_config("dedup_holder_id") {
+                if let Err(e) = cairn_store::shared_dedup::touch_holder_heartbeat(
+                    &store_dir,
+                    &expected_ns,
+                    &hid,
+                ) {
+                    tracing::warn!("shared-gc: heartbeat refresh failed: {e}");
+                }
+            }
             let report = cairn_store::shared_dedup::reclaim_unheld_records(
                 &store_dir,
                 &expected_ns,
                 &secret,
                 *reclaim_stale_holders_days,
                 *dry_run,
+                None,
             )?;
             if *dry_run {
                 println!(
                     "shared-gc[{domain_id}] DRY-RUN: scanned {}, held {}, reclaimable {}, \
-                     stale holders would drop {}, legacy/unreadable {}",
+                     stale holders would drop {}, would mark {}, would revive {}, quarantine reads skipped {}, \
+                     legacy/unreadable {}, holders re-appeared {}",
                     report.records_scanned,
                     report.held,
                     report.reclaimable,
                     report.stale_holders_dropped,
+                    report.stale_holders_marked,
+                    report.stale_holders_revived,
+                    report.quarantine_skipped,
                     report.legacy_records,
+                    report.holders_raced,
                 );
             } else {
                 println!(
                     "shared-gc[{domain_id}]: scanned {}, held {}, records reclaimed {}, \
-                     objects reclaimed {}, stale holders dropped {}, race aborts {}, \
-                     legacy/unreadable {}",
+                     objects reclaimed {}, stale holders dropped {}, marked {}, \
+                     revived {}, race aborts {}, legacy/unreadable {}, quarantine reads skipped {}, holders re-appeared {}",
                     report.records_scanned,
                     report.held,
                     report.reclaimed_records,
                     report.reclaimed_objects,
                     report.stale_holders_dropped,
+                    report.stale_holders_marked,
+                    report.stale_holders_revived,
                     report.aborted_races,
+                    report.quarantine_skipped,
                     report.legacy_records,
+                    report.holders_raced,
                 );
             }
         }
@@ -3916,7 +4002,13 @@ async fn main() -> Result<()> {
         Commands::Verify {
             force_remote,
             expect_min_files,
+            require_verified,
+            repair_index,
         } => {
+            if *repair_index {
+                let n = engine.db.rebind_all_struct_digests()?;
+                println!("verify --repair-index: re-bound structure digests for {n} file(s).");
+            }
             if *force_remote {
                 println!(
                     "verify --force-remote: bypassing local cache (proves offsite, not warm cache)"
@@ -3928,12 +4020,22 @@ async fn main() -> Result<()> {
                      verify proves structure and chunk presence only."
                 );
             }
-            let (ok, bad) = engine.verify_all().await?;
-            println!("Verify: {ok} file(s) restorable, {bad} NOT restorable.");
+            let (ok, bad, unverified) = engine.verify_all().await?;
+            println!(
+                "Verify: {ok} file(s) restorable, {bad} NOT restorable, \
+                 {unverified} content-unbound (digest pending)."
+            );
             println!(
                 "Note: verify proves restorability of *indexed* files only — not that the \
                  inventory is complete (no whole-archive signature; see THREAT_MODEL)."
             );
+            if *require_verified && unverified > 0 {
+                anyhow::bail!(
+                    "verify --require-verified: {unverified} file(s) lack a content digest \
+                     binding (written on a public-key-only host) — re-verify with the private \
+                     key or re-write the affected files"
+                );
+            }
             if let Some(min) = expect_min_files {
                 if (ok as u64) < *min {
                     anyhow::bail!(
@@ -4083,10 +4185,11 @@ async fn main() -> Result<()> {
                 );
             }
             let start = Instant::now();
-            let (ok, bad) = engine.verify_all().await?;
+            let (ok, bad, unverified) = engine.verify_all().await?;
             let duration = start.elapsed();
             println!(
-                "Check completed in {:.1}s: {ok} file(s) restorable, {bad} NOT restorable.",
+                "Check completed in {:.1}s: {ok} file(s) restorable, {bad} NOT restorable, \
+                 {unverified} content-unbound (digest pending).",
                 duration.as_secs_f64()
             );
             if let Some(min) = expect_min_files {
@@ -4110,6 +4213,21 @@ async fn main() -> Result<()> {
         } => {
             // #3: Mount specific snapshot — restore snapshot to temp file and mount that
             let archive_dir = archive_parent_dir(&args.archive);
+            // P2 #25: a snapshot mount must be read-only unless the operator
+            // explicitly asked for read-write. RW writes hit the (now-detached)
+            // snapshot temp DB and corrupt the snapshot; it would fail later
+            // anyway, so warn and force it now. `read_only` is clap's &bool, so
+            // copy it to a mutable local we can force.
+            let mut mount_read_only = *read_only;
+            if let Some(snap) = snap_id {
+                if !mount_read_only {
+                    tracing::warn!(
+                        "mount --snapshot #{snap} without --read-only: forcing read-only to \
+                         protect the snapshot from write corruption."
+                    );
+                    mount_read_only = true;
+                }
+            }
             // Use tempfile for auto-cleanup on normal exit and panics.
             // On SIGKILL the file remains but is uniquely named and harmless.
             let mut snap_tmp_file: Option<tempfile::TempPath> = None;
@@ -4176,7 +4294,7 @@ async fn main() -> Result<()> {
                     mount_options.allow_other(true);
                 }
                 mount_options.default_permissions(true);
-                if *read_only {
+                if mount_read_only {
                     mount_options.read_only(true);
                 }
 
@@ -4185,13 +4303,38 @@ async fn main() -> Result<()> {
                 let fs = cairn_fuse::CairnFs((*mount_engine).clone());
                 let mut mount_handle = session.mount_with_unprivileged(fs, mountpoint).await?;
 
-                // Graceful shutdown: unmount on SIGTERM/SIGINT so chunk
-                // write-buffers flush cleanly instead of being killed mid-write.
-                // Uses fuse3's native unmount instead of shelling out to fusermount,
-                // so it works even if fusermount is not installed.
+                // Graceful shutdown: unmount on SIGINT (Ctrl+C) and SIGTERM
+                // (P2 #25) so chunk write-buffers flush cleanly instead of being
+                // killed mid-write. Uses fuse3's native unmount instead of
+                // shelling out to fusermount, so it works even if fusermount is
+                // not installed.
                 let signal_fut = async {
-                    let _ = tokio::signal::ctrl_c().await;
-                    tracing::info!("Received signal, unmounting...");
+                    #[cfg(unix)]
+                    {
+                        use tokio::signal::unix::{signal, SignalKind};
+                        match signal(SignalKind::terminate()) {
+                            Ok(mut term) => {
+                                tokio::select! {
+                                    _ = tokio::signal::ctrl_c() => {
+                                        tracing::info!("Received signal, unmounting...");
+                                    }
+                                    _ = term.recv() => {
+                                        tracing::info!("Received SIGTERM, unmounting...");
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::error!("Failed to install SIGTERM handler ({e}); waiting on Ctrl+C only");
+                                let _ = tokio::signal::ctrl_c().await;
+                                tracing::info!("Received signal, unmounting...");
+                            }
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = tokio::signal::ctrl_c().await;
+                        tracing::info!("Received signal, unmounting...");
+                    }
                 };
                 tokio::pin!(signal_fut);
 
@@ -4472,9 +4615,17 @@ async fn main() -> Result<()> {
                     progress.inc(1);
                     continue;
                 };
+                // P2 #25: a missing parent inode was a silent continue — the
+                // file vanished from the archive with no record. Log loudly and
+                // count it (non-zero exit) so the operator sees the gap.
                 let parent_ino = match path_to_ino.get(parent) {
                     Some(ino) => *ino,
                     None => {
+                        tracing::error!(
+                            "backup: parent inode for {:?} not present in the archive index — NOT backed up",
+                            entry.path()
+                        );
+                        backup_failures += 1;
                         progress.inc(1);
                         continue;
                     }
@@ -4564,26 +4715,55 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    // BUG-FIX: Reuse existing inode instead of unlink+create.
-                    // The old unlink-then-create pattern destroyed the original
-                    // data BEFORE the new write succeeded — if the write failed
-                    // (e.g. read-only cache), the file was silently lost.
-                    // Reusing the inode keeps old chunks intact until the new
-                    // data is fully flushed.
-                    let inode = match engine.lookup(req.clone(), parent_ino, file_name).await {
-                        Ok(ent) => ent.attr.ino,
-                        Err(_) => match engine
-                            .mknod(req.clone(), parent_ino, file_name, mode, 0)
-                            .await
-                        {
-                            Ok(ent) => ent.attr.ino,
-                            Err(e) => {
-                                tracing::warn!("Error creating file {:?}: {}", path, e);
-                                progress.inc(1);
-                                continue;
-                            }
-                        },
+                    // P0#2 fix (fleet review 2026-11-29): copy-on-write staging.
+                    // Reusing the existing inode required `truncate_inode(0)`
+                    // before writing (flush_range's read-modify-write cannot
+                    // decrypt the previous version's chunks on a public-key-only
+                    // host), which DESTROYED the old content before any new byte
+                    // was durable — a crash/ENOSPC mid-write lost both versions.
+                    // Instead the new version is written into a fresh staged
+                    // inode under a hidden sibling name, then atomically swapped
+                    // into place (index atomic_rename: target name --nlink, old
+                    // inode freed only when its last name goes). A crash leaves
+                    // the OLD version fully intact; the staged copy is garbage
+                    // that `verify` ignores (marked incomplete) and the next
+                    // backup sweep removes.
+                    let existing_ino = match engine.lookup(req.clone(), parent_ino, file_name).await {
+                        Ok(ent) => Some(ent.attr.ino),
+                        Err(_) => None,
                     };
+                    let staged_name = format!(
+                        ".cairn-staged-{}-{}ns",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0)
+                    );
+                    // Sweep a staged name left by a previously killed backup.
+                    let _ = engine
+                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                        .await;
+                    let inode = match engine
+                        .mknod(
+                            req.clone(),
+                            parent_ino,
+                            std::ffi::OsStr::new(&staged_name),
+                            mode,
+                            0,
+                        )
+                        .await
+                    {
+                        Ok(ent) => ent.attr.ino,
+                        Err(e) => {
+                            tracing::warn!("Error creating file {:?}: {}", path, e);
+                            progress.inc(1);
+                            continue;
+                        }
+                    };
+                    // Replaces the (possibly old) dentry only after the new bytes
+                    // are fully written and finalized (see finalize_commit below).
+
 
                     // Remember this archive inode as the target for any later
                     // hardlink to the same source (dev, inode).
@@ -4595,9 +4775,12 @@ async fn main() -> Result<()> {
                     // fast-path, then blake3 content fingerprint to catch same-size
                     // edits that mtime cannot detect).
                     if *incremental {
+                        // P0#2: the unchanged-file check must consult the
+                        // PREVIOUS archive inode (staged inode is always empty).
+                        if let Some(prev_ino) = existing_ino {
                         if let Ok(Some(inode_info)) = {
                             let db = engine.db.clone();
-                            let ino = inode;
+                            let ino = prev_ino;
                             tokio::task::spawn_blocking(move || db.get_inode(ino))
                                 .await
                                 .unwrap_or(Ok(None))
@@ -4637,6 +4820,7 @@ async fn main() -> Result<()> {
                                     continue;
                                 }
                             }
+                        }
                         }
                     }
 
@@ -4678,9 +4862,15 @@ async fn main() -> Result<()> {
                                     let mut hasher = cairn_core::hashing::FileHasher::new();
                                     if let Err(e) = hasher.update(&data) {
                                         tracing::error!(
-                                            "backup: failed to hash inline file {:?}: {e} — NOT backed up",
+                                            "backup: failed to hash inline file {:?}: {e} — NOT backed up (staged copy dropped)",
                                             path
                                         );
+                                        let _ = engine
+                                            .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                            .await;
+                                        if metadata.nlink() > 1 {
+                                            hardlink_map.remove(&hl_key);
+                                        }
                                         backup_failures += 1;
                                         progress.inc(1);
                                         continue;
@@ -4702,10 +4892,40 @@ async fn main() -> Result<()> {
                                 });
                                 if let Err(e) = recorded {
                                     tracing::error!(
-                                        "backup: failed to record inline file {:?}: {} — NOT backed up",
+                                        "backup: failed to record inline file {:?}: {} — NOT backed up (staged copy dropped)",
                                         path,
                                         e
                                     );
+                                    let _ = engine
+                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .await;
+                                    // P1: the staged inode died — drop it from the
+                                    // hardlink map or later hardlinks link into a
+                                    // failed/non-existent inode.
+                                    if metadata.nlink() > 1 {
+                                        hardlink_map.remove(&hl_key);
+                                    }
+                                    backup_failures += 1;
+                                    progress.inc(1);
+                                    continue;
+                                }
+                                if let Err(e) = engine
+                                    .rename(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name), parent_ino, file_name)
+                                    .await
+                                {
+                                    tracing::error!(
+                                        "backup: could not commit inline replacement for {:?}: {e} — staged copy dropped, previous version still current",
+                                        path
+                                    );
+                                    let _ = engine
+                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .await;
+                                    // P1: the staged inode died — drop it from the
+                                    // hardlink map or later hardlinks link into a
+                                    // failed/non-existent inode.
+                                    if metadata.nlink() > 1 {
+                                        hardlink_map.remove(&hl_key);
+                                    }
                                     backup_failures += 1;
                                     progress.inc(1);
                                     continue;
@@ -4713,7 +4933,17 @@ async fn main() -> Result<()> {
                                 tracing::debug!("Backed up file {:?} inline", path);
                             }
                             Err(e) => {
-                                tracing::error!("backup: failed to read {:?}: {}", path, e);
+                                tracing::error!(
+                                    "backup: failed to read {:?}: {} — NOT backed up (staged copy dropped)",
+                                    path,
+                                    e
+                                );
+                                let _ = engine
+                                    .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                    .await;
+                                if metadata.nlink() > 1 {
+                                    hardlink_map.remove(&hl_key);
+                                }
                                 backup_failures += 1;
                                 progress.inc(1);
                                 continue;
@@ -4726,10 +4956,13 @@ async fn main() -> Result<()> {
                         match tokio::fs::File::open(path).await {
                             Err(e) => {
                                 tracing::error!(
-                                    "backup: failed to open {:?}: {} — NOT backed up",
+                                    "backup: failed to open {:?}: {} — NOT backed up (staged copy dropped)",
                                     path,
                                     e
                                 );
+                                let _ = engine
+                                    .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                    .await;
                                 backup_failures += 1;
                                 progress.inc(1);
                                 continue;
@@ -4745,22 +4978,34 @@ async fn main() -> Result<()> {
                                 // failure (loud) rather than back it up unprotected.
                                 if let Err(e) = engine.db.mark_file_incomplete(inode) {
                                     tracing::error!(
-                                        "backup: could not mark {:?} in progress: {e} — skipping (NOT backed up)",
+                                        "backup: could not mark {:?} in progress: {e} — skipping (NOT backed up, staged copy dropped)",
                                         path
                                     );
+                                    let _ = engine
+                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .await;
+                                    if metadata.nlink() > 1 {
+                                        hardlink_map.remove(&hl_key);
+                                    }
                                     backup_failures += 1;
                                     progress.inc(1);
                                     continue;
                                 }
-                                // Replace, don't merge: a reused inode still holds the
-                                // previous version's chunks. Without dropping them first,
-                                // every write overlaps old data and flush_range tries to
-                                // decrypt it — impossible on a public-key-only host.
+                                // P0#2: the write target is a FRESH staged inode with no
+                                // previous chunks, so flush_range never read-modify-writes
+                                // old (undecryptable on pub-only hosts) data. The clear is
+                                // kept only as a no-op safety net.
                                 if let Err(e) = engine.db.truncate_inode(inode, 0) {
                                     tracing::error!(
-                                        "backup: could not reset previous content for {:?}: {e} — NOT fully backed up",
+                                        "backup: could not reset previous content for {:?}: {e} — NOT fully backed up (staged copy dropped)",
                                         path
                                     );
+                                    let _ = engine
+                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .await;
+                                    if metadata.nlink() > 1 {
+                                        hardlink_map.remove(&hl_key);
+                                    }
                                     backup_failures += 1;
                                     progress.inc(1);
                                     continue;
@@ -4783,6 +5028,30 @@ async fn main() -> Result<()> {
                                             break;
                                         }
                                     };
+                                    // Test-only fault injection: fail the write
+                                    // loop deterministically mid-file so crash
+                                    // durability of the COW staging path is
+                                    // reproducible without signal timing.
+                                    // Double-gated: requires BOTH
+                                    // CAIRN_TEST_WRITE_FAIL_AFTER (bytes) and
+                                    // CAIRN_I_ACCEPT_CORRUPTION=1.
+                                    if let Some(limit) = std::env::var("CAIRN_TEST_WRITE_FAIL_AFTER")
+                                        .ok()
+                                        .and_then(|v| v.parse::<u64>().ok())
+                                    {
+                                        if std::env::var("CAIRN_I_ACCEPT_CORRUPTION")
+                                            .map(|v| v == "1")
+                                            .unwrap_or(false)
+                                            && offset >= limit
+                                        {
+                                            tracing::error!(
+                                                "backup: INJECTED write failure for {:?} at offset {offset}",
+                                                path
+                                            );
+                                            write_failed = true;
+                                            break;
+                                        }
+                                    }
                                     if let Err(e) = engine
                                         .write(req.clone(), inode, 0, offset, &buf[..n], 0, 0)
                                         .await
@@ -4809,9 +5078,39 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 if write_failed {
-                                    tracing::error!("backup: {:?} was NOT fully backed up", path);
+                                    tracing::error!(
+                                        "backup: {:?} was NOT fully backed up — staged copy dropped, previous version still current",
+                                        path
+                                    );
+                                    let _ = engine
+                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .await;
                                     // Drop the (possibly-broken) archive inode from the
                                     // hardlink map so later hardlinks don't link to it.
+                                    if metadata.nlink() > 1 {
+                                        hardlink_map.remove(&hl_key);
+                                    }
+                                    backup_failures += 1;
+                                    progress.inc(1);
+                                    continue;
+                                }
+                                // P0#2: fully written and size-finalized — atomically
+                                // swap the staged name into the real name. This drops
+                                // the old dentry (nlink-- ; the previous version's
+                                // content is freed ONLY when its last name disappears,
+                                // hardlink-safe), and rename refreshes name_enc for
+                                // --hide-names archives.
+                                if let Err(e) = engine
+                                    .rename(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name), parent_ino, file_name)
+                                    .await
+                                {
+                                    tracing::error!(
+                                        "backup: could not commit staged replacement for {:?}: {e} — staged copy dropped, previous version still current",
+                                        path
+                                    );
+                                    let _ = engine
+                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .await;
                                     if metadata.nlink() > 1 {
                                         hardlink_map.remove(&hl_key);
                                     }
@@ -4827,10 +5126,16 @@ async fn main() -> Result<()> {
                                 // replace_file_chunks); only the size field needs updating.
                                 if let Err(e) = engine.db.update_inode_size(inode, offset) {
                                     tracing::error!(
-                                        "backup: failed to finalize (size) {:?}: {} — NOT fully backed up",
+                                        "backup: failed to finalize (size) {:?}: {} — NOT fully backed up (staged copy dropped)",
                                         path,
                                         e
                                     );
+                                    let _ = engine
+                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .await;
+                                    if metadata.nlink() > 1 {
+                                        hardlink_map.remove(&hl_key);
+                                    }
                                     backup_failures += 1;
                                     progress.inc(1);
                                     continue;
@@ -4997,19 +5302,15 @@ async fn main() -> Result<()> {
                 },
             );
 
-            #[cfg(feature = "cloud-storage")]
-            {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(300),
-                    engine.sync_index_to_cloud(),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => tracing::error!("Failed to sync index to cloud: {e}"),
-                    Err(_) => tracing::error!("Index cloud sync timed out after 5 minutes"),
-                }
-            }
+            // P1 (fleet review 2026-11-29, Qwen38#1): do NOT publish the index
+            // to the cloud here. The end-of-command drain below can still fail
+            // to upload some chunks this fresh index references — and on drain
+            // failure it deliberately skips its own index sync. Publishing now
+            // leaves the cloud index claiming chunks that never arrived. The
+            // post-drain sync in the cloud-storage tail is the single publish
+            // point: it runs only after every queued chunk uploaded.
+            // (Local-only archives have no backends, so the post-drain block —
+            // gated on non-empty operators — never runs: nothing to publish.)
 
             if backup_failures > 0 {
                 anyhow::bail!(

@@ -860,12 +860,15 @@ echo "=== 26. Hostile: GC without master key ==="
 if [ "$GEN_AVAIL" = 1 ]; then
   (cd "$W" && "$GEN" >/dev/null 2>&1)
   db="$W/hgc.db"; db_clean "$db"
-  env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" "$db" init >/dev/null 2>&1
+  # P2 #25: init now always requires a password (low CAIRN_KDF_ITER only
+  # waives the weak-password check). Supply one so 26 keeps exercising the
+  # priv-key gate on gc rather than the password gate.
+  env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" --password "asym-pw" "$db" init >/dev/null 2>&1
   mkdir -p "$W/hgc_src"; echo "gcme" > "$W/hgc_src/f.txt"
-  env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" "$db" backup "$W/hgc_src" / >/dev/null 2>&1
-  env -u CAIRN_PASSWORD "$BIN" "$db" gc --grace-period-hours 0 >/dev/null 2>&1
+  env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" --password "asym-pw" "$db" backup "$W/hgc_src" / >/dev/null 2>&1
+  env -u CAIRN_PASSWORD "$BIN" --password "asym-pw" "$db" gc --grace-period-hours 0 >/dev/null 2>&1
   [ $? -ne 0 ] && ok "26a: GC without priv-key refused" || fail "26a: GC without priv-key accepted"
-  env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" --priv-key "$W/priv.pem" "$db" gc --grace-period-hours 0 >/dev/null 2>&1 && ok "26b: GC with priv-key succeeds" || fail "26b: GC with priv-key failed"
+  env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" --priv-key "$W/priv.pem" --password "asym-pw" "$db" gc --grace-period-hours 0 >/dev/null 2>&1 && ok "26b: GC with priv-key succeeds" || fail "26b: GC with priv-key failed"
 else
   skip "26a-26b: gen_keys not found"
 fi
@@ -1217,12 +1220,20 @@ mkdir -p "$W/sp_src"; dd if=/dev/zero of="$W/sp_src/sparse.bin" bs=1M count=0 se
 rm -rf "$W/sp_out"; mkdir "$W/sp_out"; "$BIN" "$db" extract "$W/sp_out" >/dev/null 2>&1
 [ "$(stat -c%s "$W/sp_out/sparse.bin" 2>/dev/null || echo 0)" = "52428800" ] && ok "34g: sparse file restored at full logical size" || fail "34g: sparse file size wrong"
 
-# 34h: a 0-permission (chmod 000) file owned by us is still backed up (edge_case port)
+# 34h: a chmod-000 file owned by us is UNREADABLE without privileges — the
+# backup must fail LOUDLY (non-zero exit, counted failure), NOT fabricate an
+# empty file the way the old truncate-in-place path silently did (an empty
+# restore masquerading as a backup is content loss), and the COW staging must
+# not leave a hidden .cairn-staged-* entry in the archive.
 db="$W/zp.db"; db_clean "$db"; "$BIN" "$db" init >/dev/null 2>&1
 mkdir -p "$W/zp_src"; echo "secret" > "$W/zp_src/s.txt"; chmod 000 "$W/zp_src/s.txt"
-"$BIN" "$db" backup "$W/zp_src" / >/dev/null 2>&1
+rc_h=0; "$BIN" "$db" backup "$W/zp_src" / >/dev/null 2>&1 || rc_h=$?
 rm -rf "$W/zp_out"; mkdir "$W/zp_out"; "$BIN" "$db" extract "$W/zp_out" >/dev/null 2>&1
-[ -e "$W/zp_out/s.txt" ] && ok "34h: chmod 000 file backed up and restored" || fail "34h: chmod 000 file lost"
+chmod 600 "$W/zp_src/s.txt" 2>/dev/null
+{ [ "$rc_h" -ne 0 ] && [ ! -e "$W/zp_out/s.txt" ] \
+  && ! find "$W/zp_out" -name '.cairn-staged-*' | grep -q .; } \
+  && ok "34h: chmod 000 file: loud failure, no silent empty restore, no staged garbage" \
+  || fail "34h: chmod 000 handling wrong (rc=$rc_h out=$(ls -A "$W/zp_out" 2>/dev/null | tr '\n' ' '))"
 
 # 34i: an empty (0-byte) file round-trips as an empty file (edge_case port)
 db="$W/ef.db"; db_clean "$db"; "$BIN" "$db" init >/dev/null 2>&1
@@ -1268,10 +1279,17 @@ HLA_INO=$(stat -c%i "$W/hl_out/hla" 2>/dev/null); HLB_INO=$(stat -c%i "$W/hl_out
 { [ -n "$HLA_INO" ] && [ "$HLA_INO" = "$HLB_INO" ]; } \
   && ok "34m: extract recreates the on-disk hardlink (shared inode)" || fail "34m: extract split the hardlink ($HLA_INO != $HLB_INO)"
 HPS=$("$BIN" "$db" status 2>/dev/null | grep -iE "Physical" | grep -oE '[0-9]+' | head -1)
-# "shared payload\n" (15 B) is inline and now envelope-encrypted at rest, so ONE
-# stored copy is ~48 B (magic + nonce + AES-GCM tag). Dedup (hardlink → one inode)
-# means ~one copy; two undeduped copies would be ~96 B. <90 proves dedup.
-{ [ -n "$HPS" ] && [ "$HPS" -lt 90 ]; } && ok "34n: hardlinked content stored once (dedup, ${HPS} B)" || fail "34n: hardlink not deduped (${HPS:-none} B)"
+# "shared payload\n" (15 B) is inline and envelope-encrypted at rest. EVERY
+# chunk (inline envelopes included) is padded to the next 4096-byte block —
+# CRIME/BREACH size-obfuscation mitigation, comp_type |= 0x80 — so ONE stored
+# copy costs ~4.3 KB (pad + orig_len + tag + nonce + sealed_record + KEK wrap),
+# not ~48 B (the old expectation predated the padding). Dedup (hardlink -> one
+# inode) means one copy; undeduped two names would cost ~8.6 KB. 1x..2x proves
+# dedup. (Empirically: an identical archive with ONE name measures the SAME
+# bytes, so the hardlink path provably stores one copy.)
+{ [ -n "$HPS" ] && [ "$HPS" -ge 4000 ] && [ "$HPS" -lt 6500 ]; } \
+  && ok "34n: hardlinked content stored once (dedup, one padded copy = ${HPS} B)" \
+  || fail "34n: hardlink dedup check failed (${HPS:-none} B; expect one 4 KiB-padded copy ~4.3k)"
 
 # 34o: `init --force` fully resets the archive (data wipe), so old files are
 # gone. Previously --force only re-rolled the config and left old files readable.
@@ -1301,6 +1319,23 @@ if command -v setfattr >/dev/null 2>&1 && command -v getfattr >/dev/null 2>&1; t
 else
   skip "34p: setfattr/getfattr not available"
 fi
+
+# 34q: `status` must make dedup VISIBLE. "(out of N total)" used COUNT of
+# chunk_index (unique stored objects) as the denominator — for a tree of two
+# identical files it printed "N (out of N)", i.e. exactly what NO-dedup looks
+# like, and real under/over-reporting was undetectable. The denominator is now
+# live-tree chunk REFERENCES: two copies of the same content => 2x references.
+db="$W/ud.db"; db_clean "$db"
+mkdir -p "$W/ud_s"; head -c 300000 /dev/urandom | base64 > "$W/ud_s/f1.bin"
+cp "$W/ud_s/f1.bin" "$W/ud_s/f2.bin"
+"$BIN" "$db" init >/dev/null 2>&1
+"$BIN" "$db" backup "$W/ud_s" / >/dev/null 2>&1
+UDOUT=$("$BIN" "$db" status 2>/dev/null | grep "Unique data chunks")
+UNQ=$(printf '%s' "$UDOUT" | sed -E 's/.*: *([0-9]+) .*/\1/')
+REFS=$(printf '%s' "$UDOUT" | sed -E 's/.*out of ([0-9]+) live.*/\1/')
+{ [ -n "$UNQ" ] && [ -n "$REFS" ] && [ "$REFS" -ge $((UNQ * 2)) ]; } \
+  && ok "34q: status shows dedup ($UNQ unique vs $REFS references)" \
+  || fail "34q: status hides dedup (line: ${UDOUT:-missing})"
 
 ###############################################################################
 # 35. Paranoid / Hostile Audit scenarios (P0/P1 — только из документации)

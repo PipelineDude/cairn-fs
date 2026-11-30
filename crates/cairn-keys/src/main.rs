@@ -194,6 +194,17 @@ fn cmd_combine(args: &[String]) -> Res {
         .into());
     }
 
+    // P1 hardening (fleet review 2026-11-29): a repeated x-coordinate — a
+    // tampered or duplicated share set — drives Shamir into DEGENERATE
+    // interpolation, which in blahaj may silently return a WRONG secret instead
+    // of erroring. Reject repeated x before recovery.
+    let mut xs: Vec<u8> = shares.iter().map(|s| s.x.0).collect();
+    xs.sort();
+    if xs.windows(2).any(|w| w[0] == w[1]) {
+        return Err("duplicate share x-coordinates detected — refusing to reconstruct                     (duplicated or tampered share file?)"
+            .into());
+    }
+
     // The reconstructed secret is the master key material — Zeroizing wipes it on drop
     // (every path out of `run()` runs Drop).
     let recovered = zeroize::Zeroizing::new(

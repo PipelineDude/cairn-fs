@@ -120,6 +120,7 @@ fn create_dummy_engine() -> (cairn_core::CairnEngine, tempfile::TempDir) {
         last_index_hash: Default::default(),
         no_comp_ext: vec![],
         write_locks: dashmap::DashMap::new(),
+        open_files: std::sync::Arc::new(dashmap::DashMap::new()),
         decrypted_chunk_cache: std::sync::Arc::new(tokio::sync::Mutex::new(lru::LruCache::new(
             std::num::NonZeroUsize::new(256).unwrap(),
         ))),

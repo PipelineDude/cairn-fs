@@ -140,6 +140,11 @@ pub struct InclusionProof {
 }
 
 pub fn merkle_root_consistent(leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        // P2 #24: empty input panicked; a zero root is the "no leaves"
+        // sentinel and callers already treat root mismatch as false.
+        return [0u8; 32];
+    }
     let mut level: Vec<[u8; 32]> = leaves.to_vec();
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));

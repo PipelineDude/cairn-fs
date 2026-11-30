@@ -172,6 +172,7 @@ impl Vfs {
             no_comp_ext,
             write_buffers: Arc::new(dashmap::DashMap::new()),
             write_locks: dashmap::DashMap::new(),
+            open_files: std::sync::Arc::new(dashmap::DashMap::new()),
             decrypted_chunk_cache: Arc::new(tokio::sync::Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(256).unwrap_or_else(|| unreachable!()),
             ))),
@@ -272,69 +273,88 @@ impl Vfs {
     /// Resolve a path to an inode. Returns `None` if not found.
     /// Follows symlinks encountered during path traversal (POSIX semantics).
     pub async fn resolve_path(&self, path: &str) -> anyhow::Result<Option<u64>> {
-        let mut current_path = path.to_owned();
+        // BF-P0 (fleet review 2026-11-29): component-at-a-time resolution with
+        // symlink following, modelled on the kernel link_path_walk: a symlink
+        // component is replaced IN PLACE by its target components and the walk
+        // continues in the PARENT directory. The previous string-rewrite loop
+        // dropped the tail behind a symlink (`parts[..=idx]`): `/link/b`
+        // resolved to the link target and relative links with a tail re-entered
+        // the same component forever (ELOOP error). Components are owned Strings
+        // so a target spliced mid-walk can outlive the buffer it was decoded
+        // from; `parent_ino` remembers where the link lived.
+        let mut parts: Vec<String> =
+            path.trim_start_matches(0x2f as char).split(0x2f as char).map(str::to_owned).collect();
+        let mut current_ino = 1u64; // root
+        let mut parent_ino = 1u64; // directory the current component resolves in
+        let mut i = 0usize;
+        let mut skips = 0usize; // symlink follows (loop guard)
 
-        // Max symlink-follow iterations to prevent infinite loops.
-        for _ in 0..40 {
-            let parts: Vec<&str> = current_path.trim_start_matches('/').split('/').collect();
-            if parts.is_empty() || (parts.len() == 1 && parts[0].is_empty()) {
-                return Ok(Some(1)); // root
+        while i < parts.len() {
+            let part = parts[i].clone();
+            i += 1;
+            if part.is_empty() || part == "." {
+                continue;
             }
-
-            let mut current_ino = 1u64;
-            let mut symlink_found = false;
-
-            for (idx, part) in parts.iter().enumerate() {
-                if part.is_empty() {
-                    continue;
-                }
-                let db = self.engine.db.clone();
-                let parent = current_ino;
-                // --hide-names: dentries are keyed by the lookup key, so match the
-                // path component's key (the name itself in normal archives).
-                let key = self.engine.crypto.name_lookup_key(parent, part)?;
-                let dentries = tokio::task::spawn_blocking(move || db.list_dentries(parent))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))??;
-
-                current_ino = match dentries.iter().find(|(n, _, _)| n == &key) {
-                    Some((_, _, ino)) => *ino,
-                    None => return Ok(None),
-                };
-
-                let inode_info = tokio::task::spawn_blocking({
-                    let db = self.engine.db.clone();
-                    move || db.get_inode(current_ino)
-                })
+            let db = self.engine.db.clone();
+            let parent = current_ino;
+            // --hide-names: dentries are keyed by the lookup key, so match the
+            // path component key (the name itself in normal archives).
+            let key = self.engine.crypto.name_lookup_key(parent, &part)?;
+            let dentries = tokio::task::spawn_blocking(move || db.list_dentries(parent))
                 .await
                 .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))??;
+            current_ino = match dentries.iter().find(|(n, _, _)| n == &key) {
+                Some((_, _, ino)) => *ino,
+                None => return Ok(None),
+            };
 
-                if let Some((mode, _, _, _, _, _, _, _)) = inode_info {
-                    let file_type = mode & libc::S_IFMT;
-                    if file_type == libc::S_IFLNK {
-                        let target = self.readlink(current_ino).await?;
-                        let target_str = std::str::from_utf8(&target)
-                            .map_err(|e| anyhow::anyhow!("symlink target not UTF-8: {e}"))?;
-                        if target_str.starts_with('/') {
-                            current_path = target_str.to_owned();
-                        } else {
-                            let parent_path = format!("/{}", parts[..=idx].join("/"));
-                            current_path = format!("{parent_path}/{target_str}");
-                        }
-                        symlink_found = true;
-                        break;
+            let inode_info = tokio::task::spawn_blocking({
+                let db = self.engine.db.clone();
+                move || db.get_inode(current_ino)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))??;
+
+            if let Some((mode, _, _, _, _, _, _, _)) = inode_info {
+                if mode & libc::S_IFMT == libc::S_IFLNK {
+                    skips += 1;
+                    if skips > 40 {
+                        return Err(anyhow::anyhow!(
+                            "resolve_path: too many symlink follows (possible loop)"
+                        ));
                     }
+                    let target = self.readlink(current_ino).await?;
+                    let target_str = std::str::from_utf8(&target)
+                        .map_err(|e| anyhow::anyhow!("symlink target not UTF-8: {e}"))?;
+                    let base = if target_str.starts_with(0x2f as char) {
+                        // absolute target: restart the walk from the archive root
+                        current_ino = 1;
+                        0usize
+                    } else {
+                        // relative target: resolve it in the directory the link
+                        // lives in, then continue with the untouched tail
+                        current_ino = parent_ino;
+                        i - 1
+                    };
+                    let tail: Vec<String> = parts[i..].to_vec();
+                    let mut t: Vec<String> = parts[..base].to_vec();
+                    t.extend(
+                        target_str
+                            .trim_start_matches(0x2f as char)
+                            .split(0x2f as char)
+                            .map(str::to_owned),
+                    );
+                    t.extend(tail);
+                    parts = t;
+                    i = base;
+                } else {
+                    // regular directory/file: it becomes the parent for the
+                    // next component.
+                    parent_ino = current_ino;
                 }
             }
-
-            if !symlink_found {
-                return Ok(Some(current_ino));
-            }
-            // Loop continues with new resolved path.
         }
-        Err(anyhow::anyhow!(
-            "resolve_path: too many symlink follows (possible loop)"
-        ))
+        Ok(Some(current_ino))
     }
 
     /// Extract all files to a destination directory.

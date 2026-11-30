@@ -26,3 +26,6 @@ graphify-out/
 *.db-shm
 *.db-wal
 *.db.lock
+
+# cargo-fuzz build artifacts (fuzz/ is a separate, non-workspace crate)
+/fuzz/target

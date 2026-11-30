@@ -153,25 +153,39 @@ pub fn put_shared_object(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
+    // BF-P0 (fleet review 2026-11-29): write to a unique temp name, fsync, then
+    // rename into place. The previous create_new+write in-place left a PARTIAL
+    // file under the final object name when a crash interrupted the write —
+    // every later put read it, failed the hash check and bailed, permanently
+    // blocking re-publication of that content until manual intervention.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!("{object_id}.tmp-{}-{nanos}", std::process::id());
+    let tmp_path = path.with_file_name(&tmp_name);
     {
-        Ok(mut file) => {
-            use std::io::Write;
-            file.write_all(ciphertext)?;
-            file.sync_all()?;
-            Ok(())
-        }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        use std::io::Write;
+        file.write_all(ciphertext)?;
+        file.sync_all()?;
+    }
+    match std::fs::rename(&tmp_path, &path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // A concurrent publisher won the race (POSIX rename is atomic):
+            // the existing canonical object decides.
+            let remove_tmp = std::fs::remove_file(&tmp_path);
             let existing = std::fs::read(&path)?;
             if blake3::hash(&existing).to_hex().as_str() != object_id {
                 anyhow::bail!("shared object {object_id} exists but fails its hash check");
             }
+            let _ = remove_tmp;
             Ok(())
         }
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -359,6 +373,54 @@ pub fn remove_shared_holder(
     }
 }
 
+// ── P1 #11: per-archive liveness heartbeat ───────────────────────────────
+// `holders/_hb/<holder_id>` — one tiny file per archive per domain, touched
+// when the archive OPENS and on every shared-gc run. Age-based stale reclaim
+// judges a holder by max(holder-file mtime, heartbeat mtime), so an archive
+// that can still open (even with zero dedup hits for weeks) is never treated
+// as destroyed. Without a heartbeat, "idle" and "dead" are indistinguishable.
+fn hb_dir(records_dir: &str, namespace: &str) -> std::path::PathBuf {
+    Path::new(records_dir)
+        .join(format!("dedup/shared/{namespace}/holders"))
+        .join("_hb")
+}
+
+pub fn touch_holder_heartbeat(
+    records_dir: &str,
+    namespace: &str,
+    holder_id: &str,
+) -> anyhow::Result<()> {
+    validate_storage_component(namespace, "namespace")?;
+    validate_storage_component(holder_id, "holder id")?;
+    let dir = hb_dir(records_dir, namespace);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| anyhow::anyhow!("cannot create heartbeat dir {}: {e}", dir.display()))?;
+    let p = dir.join(holder_id);
+    // touch semantics: recreate so mtime = now (std has no futimens).
+    if let Err(e) = std::fs::remove_file(&p) {
+        if e.kind() != ErrorKind::NotFound {
+            anyhow::bail!("cannot reset heartbeat {}: {e}", p.display());
+        }
+    }
+    std::fs::write(&p, b"hb")
+        .map_err(|e| anyhow::anyhow!("cannot write heartbeat {}: {e}", p.display()))?;
+    Ok(())
+}
+
+pub fn heartbeat_mtime(
+    records_dir: &str,
+    namespace: &str,
+    holder_id: &str,
+) -> Option<std::time::SystemTime> {
+    if validate_storage_component(namespace, "namespace").is_err()
+        || validate_storage_component(holder_id, "holder id").is_err()
+    {
+        return None;
+    }
+    let p = hb_dir(records_dir, namespace).join(holder_id);
+    std::fs::metadata(p).ok()?.modified().ok()
+}
+
 /// Drop every holder link named `holder_id` across the whole namespace —
 /// the operator escape hatch for an archive destroyed WITHOUT a destroy
 /// flow, when its (random, per-archive) holder id is known: `cairn
@@ -411,7 +473,13 @@ pub struct DomainGcReport {
     pub reclaimed_records: u64,
     pub reclaimed_objects: u64,
     pub stale_holders_dropped: u64,
+    pub stale_holders_marked: u64,
+    pub stale_holders_revived: u64,
     pub aborted_races: u64,
+    pub quarantine_skipped: u64,
+    /// P2 #28: passes where a holder re-appeared between the initial listing
+    /// and the final delete; the reclaim was deferred to the next pass.
+    pub holders_raced: u64,
     pub legacy_records: u64,
 }
 
@@ -438,6 +506,7 @@ pub fn reclaim_unheld_records(
     secret: &[u8],
     reclaim_stale_holders_days: Option<u64>,
     dry_run: bool,
+    now_override: Option<std::time::SystemTime>,
 ) -> anyhow::Result<DomainGcReport> {
     use std::time::Duration;
     if !holders_enabled(records_dir, namespace) {
@@ -457,7 +526,7 @@ pub fn reclaim_unheld_records(
     };
     let stale_age =
         reclaim_stale_holders_days.map(|d| Duration::from_secs(d.saturating_mul(86_400)));
-    let now = std::time::SystemTime::now();
+    let now = now_override.unwrap_or_else(std::time::SystemTime::now);
     // Partition: crash-recovery leftovers (a pass that died between
     // quarantining a record and deleting it leaves `<cid>.reclaim-pending`)
     // are resolved FIRST, before scanning fresh `.json` records.
@@ -498,7 +567,20 @@ pub fn reclaim_unheld_records(
         let holders = list_shared_holders(records_dir, namespace, &content_id)?;
         // Path-bind the quarantined record to its file name before trusting
         // its object binding (same rule as read_shared_record).
-        let bytes = std::fs::read(&pending_path).unwrap_or_default();
+        let bytes = match std::fs::read(&pending_path) {
+            Ok(bytes) => bytes,
+            // A transient I/O error (EIO, a permission race, ...) is NOT a
+            // corrupt record: the same read may succeed on the next pass.
+            // Dropping every holder and the quarantine here would orphan
+            // the domain object forever. Treat the pass as inconclusive.
+            Err(e) => {
+                tracing::warn!(
+                    "domain gc: transient error reading quarantined record {pending_path:?}: {e} — inconclusive, skipping this pass"
+                );
+                report.quarantine_skipped += 1;
+                continue;
+            }
+        };
         let record = decrypt_record_bytes(&bytes, secret)
             .ok()
             .filter(|rec| rec.content_id == content_id && rec.domain_ns == namespace);
@@ -526,6 +608,17 @@ pub fn reclaim_unheld_records(
             for (hid, _) in holders {
                 remove_shared_holder(records_dir, namespace, &content_id, &hid)?;
             }
+        }
+        // P2 #28: TOCTOU — a holder can bond between the listing above and
+        // this delete (an archive adopting this content right now). Re-probe;
+        // if one appeared, leave the quarantine file in place: the next pass
+        // sees the holder and takes the restore path instead.
+        if !list_shared_holders(records_dir, namespace, &content_id)?.is_empty() {
+            tracing::warn!(
+                "domain gc: holder re-appeared for {content_id} — deferring reclaim to next pass"
+            );
+            report.holders_raced += 1;
+            continue;
         }
         // No holders: finish the interrupted reclaim. The object may or may
         // not have been deleted already (remove_shared_object is idempotent).
@@ -556,15 +649,56 @@ pub fn reclaim_unheld_records(
             }
         };
         if let Some(age) = stale_age {
-            for (hid, mtime) in list_shared_holders(records_dir, namespace, &content_id)? {
+            // P1 #11 (fleet review 2026-11-29): age-based reclaim is
+            // two-phase and heartbeat-aware. A holder link is judged by the
+            // FRESHER of its own mtime and the archive's
+            // `holders/_hb/<hid>` heartbeat (touched on every open and every
+            // shared-gc run) — an archive that is alive but idle is NOT
+            // stale. Gray zone (older than the threshold, younger than TWICE
+            // it): the link is only MARKED `<hid>.stale`; a marked link still
+            // counts as a holder, so the content stays pinned. Only past two
+            // full stale windows is the link actually dropped. A marked link
+            // whose heartbeat refreshed REVIVES to plain.
+            for (name, mtime) in list_shared_holders(records_dir, namespace, &content_id)? {
+                let is_mark = name.ends_with(".stale");
+                let hid = name.trim_end_matches(".stale");
+                let hb = heartbeat_mtime(records_dir, namespace, hid);
+                let eff = hb.map(|h| h.max(mtime)).unwrap_or(mtime);
                 // duration_since Errs when mtime is in the future (clock
                 // skew): a future mtime is NOT old — never drop on skew.
-                let old = now.duration_since(mtime).map(|d| d > age).unwrap_or(false);
-                if old {
+                let age_now = now.duration_since(eff).unwrap_or(Duration::ZERO);
+                let hd = holder_dir(records_dir, namespace, &content_id)?;
+                if age_now <= age {
+                    if is_mark {
+                        report.stale_holders_revived += 1;
+                        if !dry_run {
+                            match std::fs::rename(hd.join(&name), hd.join(hid)) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    anyhow::bail!("domain gc: cannot revive holder {name}: {e}")
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if age_now > age.saturating_mul(2) {
                     if !dry_run {
-                        remove_shared_holder(records_dir, namespace, &content_id, &hid)?;
+                        remove_shared_holder(records_dir, namespace, &content_id, &name)?;
                     }
                     report.stale_holders_dropped += 1;
+                } else if !is_mark {
+                    if !dry_run {
+                        match std::fs::rename(hd.join(&name), hd.join(format!("{name}.stale"))) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            Err(e) => {
+                                anyhow::bail!("domain gc: cannot mark holder {name}: {e}")
+                            }
+                        }
+                    }
+                    report.stale_holders_marked += 1;
                 }
             }
         }
@@ -1284,13 +1418,13 @@ mod tests {
 
         // No holders/ENABLED marker (store built by a pre-refcount version):
         // reclaim must refuse, never mass-delete.
-        let err = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false).unwrap_err();
+        let err = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap_err();
         assert!(err.to_string().contains("holders/ENABLED"), "{err}");
         assert!(read_shared_object(d, "team-a|fing", &oid).is_ok());
 
         // Marker present + our holder: kept.
         add_shared_holder(d, "team-a|fing", "cid-1", "holder-a").unwrap();
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
         assert_eq!(rep.records_scanned, 1);
         assert_eq!(rep.held, 1);
         assert_eq!(rep.reclaimed_records, 0);
@@ -1299,10 +1433,10 @@ mod tests {
 
         // Holder released: reclaimed (record + object gone, holders dir gone).
         remove_shared_holder(d, "team-a|fing", "cid-1", "holder-a").unwrap();
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, true).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, true, None).unwrap();
         assert_eq!(rep.reclaimable, 1);
         assert!(read_shared_object(d, "team-a|fing", &oid).is_ok()); // dry-run kept
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
         assert_eq!(rep.reclaimed_records, 1);
         assert_eq!(rep.reclaimed_objects, 1);
         assert!(
@@ -1333,15 +1467,101 @@ mod tests {
 
         // age=0 days: every link (created moments ago, already >0s old) is
         // stale → dropped → content becomes reclaimable.
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, Some(0), false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, Some(0), false, None).unwrap();
         assert_eq!(rep.stale_holders_dropped, 1);
         assert_eq!(rep.reclaimed_records, 1);
         // With a generous N the same fresh link is kept.
         atomic_get_or_create_local(d, &rec, SECRET).await.unwrap();
         add_shared_holder(d, "team-a|fing", "cid-1", "holder-live").unwrap();
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, Some(90), false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, Some(90), false, None).unwrap();
         assert_eq!(rep.stale_holders_dropped, 0);
         assert_eq!(rep.held, 1);
+    }
+
+    // ── P1 #11 (fleet review 2026-11-29): heartbeat + two-phase stale ────
+    fn backdate_file(path: &std::path::Path, days: u64) {
+        // File::set_times is unstable; GNU touch gives us deterministic
+        // mtimes without pulling a new dev-dependency offline.
+        let t = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(days * 86_400);
+        let secs = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let ok = std::process::Command::new("touch")
+            .args(["-m", "-d"])
+            .arg(format!("@{secs}"))
+            .arg(path)
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        assert!(ok, "backdating {path:?} failed");
+    }
+
+    fn holder_link(d: &str, ns: &str, cid: &str, name: &str) -> std::path::PathBuf {
+        std::path::Path::new(d)
+            .join(format!("dedup/shared/{ns}/holders/{cid}/{name}"))
+    }
+
+    fn hb_path(d: &str, ns: &str, hid: &str) -> std::path::PathBuf {
+        std::path::Path::new(d)
+            .join(format!("dedup/shared/{ns}/holders/_hb/{hid}"))
+    }
+
+    #[tokio::test]
+    async fn heartbeat_and_two_phase_stale_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        let ns = "team-a|fing";
+        let obj_bytes = b"obj-1 bytes";
+        let oid = blake3::hash(obj_bytes).to_hex().to_string();
+        let rec = sample_record(ns, "cid-1", &oid);
+        atomic_get_or_create_local(d, &rec, SECRET).await.unwrap();
+        put_shared_object(d, ns, &oid, obj_bytes).unwrap();
+
+        for h in ["hb-live", "gray-old", "dead-old"] {
+            add_shared_holder(d, ns, "cid-1", h).unwrap();
+        }
+        backdate_file(&holder_link(d, ns, "cid-1", "hb-live"), 25);
+        backdate_file(&holder_link(d, ns, "cid-1", "gray-old"), 15);
+        backdate_file(&holder_link(d, ns, "cid-1", "dead-old"), 25);
+        touch_holder_heartbeat(d, ns, "hb-live").unwrap();
+        backdate_file(&hb_path(d, ns, "hb-live"), 1);
+        assert!(heartbeat_mtime(d, ns, "hb-live").is_some());
+        assert!(heartbeat_mtime(d, ns, "ghost-holder").is_none());
+
+        let now = std::time::SystemTime::now();
+        // 10d threshold: hb-live pinned by its 1d-old heartbeat; gray-old
+        // (15d) only MARKED; dead-old (25d, past 2x) dropped.
+        let rep = reclaim_unheld_records(d, ns, SECRET, Some(10), false, Some(now)).unwrap();
+        assert_eq!(rep.stale_holders_dropped, 1, "only dead-old: {rep:?}");
+        assert_eq!(rep.stale_holders_marked, 1);
+        assert_eq!(rep.stale_holders_revived, 0);
+        assert_eq!(rep.reclaimed_records, 0, "two pins remain: {rep:?}");
+        assert!(holder_link(d, ns, "cid-1", "gray-old.stale").exists());
+        assert!(!holder_link(d, ns, "cid-1", "gray-old").exists());
+        assert!(holder_link(d, ns, "cid-1", "hb-live").exists());
+
+        // A marked link still PINS: an identical repeat scan changes nothing.
+        let rep = reclaim_unheld_records(d, ns, SECRET, Some(10), false, Some(now)).unwrap();
+        assert_eq!(rep.stale_holders_marked, 0);
+        assert_eq!(rep.stale_holders_dropped, 0);
+        assert_eq!(rep.reclaimed_records, 0, "stale mark still pins: {rep:?}");
+
+        // Revival: the archive is alive again (heartbeat touched now) — the
+        // marked link goes back to plain and stops aging toward deletion.
+        touch_holder_heartbeat(d, ns, "gray-old").unwrap();
+        let rep = reclaim_unheld_records(d, ns, SECRET, Some(10), false, Some(now)).unwrap();
+        assert_eq!(rep.stale_holders_revived, 1, "heartbeat revives: {rep:?}");
+        assert!(holder_link(d, ns, "cid-1", "gray-old").exists());
+        assert!(!holder_link(d, ns, "cid-1", "gray-old.stale").exists());
+
+        // Heartbeats gone, links truly ancient: both dropped, and the record
+        // now has zero holders -> reclaimed in the SAME pass.
+        std::fs::remove_file(hb_path(d, ns, "hb-live")).unwrap();
+        std::fs::remove_file(hb_path(d, ns, "gray-old")).unwrap();
+        backdate_file(&holder_link(d, ns, "cid-1", "gray-old"), 30);
+        let rep = reclaim_unheld_records(d, ns, SECRET, Some(10), false, Some(now)).unwrap();
+        assert_eq!(rep.stale_holders_dropped, 2, "hb-live + gray-old: {rep:?}");
+        assert_eq!(rep.reclaimed_records, 1);
+        assert!(read_shared_object(d, ns, &oid).is_err(), "unpinned content reclaimed");
     }
 
     /// Targeted operator cleanup: drop ONE holder id across the namespace;
@@ -1403,7 +1623,7 @@ mod tests {
         assert!(holders_enabled(d, "team-a|fing"));
 
         // Reclaim now frees cid-2 (empty holder dir) but keeps cid-1 (held).
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
         assert_eq!(rep.reclaimed_records, 1);
         assert_eq!(rep.held, 1);
         assert!(read_shared_object(d, "team-a|fing", &oid1).is_ok());
@@ -1430,7 +1650,7 @@ mod tests {
         )
         .unwrap();
         // Holder present: the next pass restores the record.
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
         assert_eq!(rep.aborted_races, 1);
         assert!(
             read_shared_record(d, "team-a|fing", "cid-1", SECRET)
@@ -1449,7 +1669,7 @@ mod tests {
         )
         .unwrap();
         remove_shared_object(d, "team-a|fing", &oid).unwrap();
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
         assert_eq!(rep.reclaimed_records, 1);
         assert!(read_shared_object(d, "team-a|fing", &oid).is_err());
         assert!(!ns_dir.join("cid-1.reclaim-pending").exists());
@@ -1479,7 +1699,7 @@ mod tests {
         put_shared_object(d, "team-a|fing", &new_oid, new_bytes).unwrap();
         add_shared_holder(d, "team-a|fing", "cid-new", "holder-n1").unwrap();
 
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
         assert_eq!(rep.reclaimed_records, 0);
         assert_eq!(rep.legacy_records, 1);
         assert!(read_shared_object(d, "team-a|fing", &oid).is_ok());
@@ -1487,7 +1707,7 @@ mod tests {
         // Refcount-aware record with ALL links dropped (empty holder dir
         // proves provenance) IS reclaimable; the legacy record stays.
         remove_shared_holder(d, "team-a|fing", "cid-new", "holder-n1").unwrap();
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
         assert_eq!(rep.reclaimed_records, 1);
         assert_eq!(rep.legacy_records, 1);
         assert!(read_shared_object(d, "team-a|fing", &oid).is_ok());
@@ -1528,7 +1748,7 @@ mod tests {
         put_shared_object(d, "team-a|fing", &new_oid, new_bytes).unwrap();
         add_shared_holder(d, "team-a|fing", "cid-1", "holder-b").unwrap();
 
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
         assert_eq!(rep.aborted_races, 1);
         assert_eq!(rep.reclaimed_records, 0);
         assert!(!ns_dir.join("cid-1.reclaim-pending").exists());
@@ -1564,7 +1784,7 @@ mod tests {
         remove_shared_object(d, "team-a|fing", &oid).unwrap();
         add_shared_holder(d, "team-a|fing", "cid-1", "holder-late").unwrap();
 
-        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false).unwrap();
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
         assert_eq!(rep.reclaimed_records, 1);
         assert_eq!(rep.aborted_races, 0);
         assert!(!ns_dir.join("cid-1.reclaim-pending").exists());
@@ -1710,5 +1930,113 @@ mod tests {
 
     fn hex_encode(bytes: &[u8; 32]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    // ── P1 #12 (fleet review 2026-11-29): a transient read error on a
+    //    quarantined record must be INCONCLUSIVE. Before the fix the
+    //    `unwrap_or_default()` turned an EIO/permission race into an empty
+    //    record, which dropped every holder and deleted the quarantine —
+    //    orphaning the domain object forever.
+    #[tokio::test]
+    // P2 #28 invariant: a quarantined record with an ACTIVE holder and a live
+    // object is never reclaimed — the guard chain (initial listing + the
+    // re-probe right before the delete) must restore the record instead. The
+    // true race (holder bonding mid-pass) is not injectable single-threaded;
+    // this pins the invariant the re-probe protects.
+    async fn p2_28_holder_present_blocks_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        let obj_bytes = b"obj-p2-28 bytes";
+        let oid = blake3::hash(obj_bytes).to_hex().to_string();
+        let rec = sample_record("team-a|fing", "cid-28", &oid);
+        atomic_get_or_create_local(d, &rec, SECRET).await.unwrap();
+        put_shared_object(d, "team-a|fing", &oid, obj_bytes).unwrap();
+        add_shared_holder(d, "team-a|fing", "cid-28", "holder-28").unwrap();
+
+        // Simulate the interrupted pass: rename the record aside (quarantine),
+        // keep object + holder alive.
+        let ns_dir = dir.path().join("dedup/shared/team-a|fing");
+        std::fs::rename(
+            ns_dir.join("cid-28.json"),
+            ns_dir.join("cid-28.reclaim-pending"),
+        )
+        .unwrap();
+
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
+        // Restored, not reclaimed:
+        assert_eq!(rep.reclaimed_records, 0, "{rep:?}");
+        assert_eq!(rep.reclaimed_objects, 0, "{rep:?}");
+        assert!(!ns_dir.join("cid-28.reclaim-pending").exists(), "{rep:?}");
+        assert!(ns_dir.join("cid-28.json").exists(), "{rep:?}");
+        assert!(!list_shared_holders(d, "team-a|fing", "cid-28").unwrap().is_empty());
+        assert!(read_shared_object(d, "team-a|fing", &oid).is_ok());
+    }
+
+    #[tokio::test]
+    async fn p1_12_transient_quarantine_read_skipped() {
+        // A 0o000 read only fails for a non-root process; under root the
+        // permission bits are bypassed and the simulation is meaningless.
+        // `id -u` avoids pulling libc into dev-deps just for geteuid().
+        let running_as_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false);
+        if running_as_root {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        // read_shared_object hash-verifies, so the object id must be the real
+        // blake3 of the bytes (fake ids only work where objects are unread).
+        let obj_bytes = b"obj-1 bytes";
+        let oid = blake3::hash(obj_bytes).to_hex().to_string();
+        let rec = sample_record("team-a|fing", "cid-1", &oid);
+        atomic_get_or_create_local(d, &rec, SECRET).await.unwrap();
+        put_shared_object(d, "team-a|fing", &oid, obj_bytes).unwrap();
+        add_shared_holder(d, "team-a|fing", "cid-1", "holder-a").unwrap();
+
+        // A pass that quarantined the record and died before deleting
+        // anything: rename the record aside, keep the object + holder.
+        let ns_dir = dir.path().join("dedup/shared/team-a|fing");
+        std::fs::rename(
+            ns_dir.join("cid-1.json"),
+            ns_dir.join("cid-1.reclaim-pending"),
+        )
+        .unwrap();
+        // Transient read error: a 0o000 file gives EACCES for the non-root
+        // owner — exactly the race the fix must not read as "record".
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            ns_dir.join("cid-1.reclaim-pending"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+
+        // The read errors -> the pass is INCONCLUSIVE: no links dropped, no
+        // quarantine deleted, object untouched.
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
+        assert_eq!(rep.quarantine_skipped, 1, "{rep:?}");
+        assert_eq!(rep.reclaimed_records, 0, "{rep:?}");
+        assert!(!list_shared_holders(d, "team-a|fing", "cid-1").unwrap().is_empty());
+        assert!(read_shared_object(d, "team-a|fing", &oid).is_ok());
+        // Restore read perms (a 0o000 file's existence is verified without
+        // reading it), then confirm the pass did NOT remove the quarantine.
+        std::fs::set_permissions(
+            ns_dir.join("cid-1.reclaim-pending"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert!(ns_dir.join("cid-1.reclaim-pending").exists());
+
+        // Readable again -> the holder + object are live, so the record is
+        // RESTORED (not reclaimed), per the existing quarantine rules.
+        let rep = reclaim_unheld_records(d, "team-a|fing", SECRET, None, false, None).unwrap();
+        assert_eq!(rep.quarantine_skipped, 0, "{rep:?}");
+        assert_eq!(rep.reclaimed_records, 0, "{rep:?}");
+        assert_eq!(rep.aborted_races, 1, "{rep:?}");
+        assert!(read_shared_record(d, "team-a|fing", "cid-1", SECRET).unwrap().is_some());
+        assert!(ns_dir.join("cid-1.json").exists());
+        assert!(!ns_dir.join("cid-1.reclaim-pending").exists());
     }
 }

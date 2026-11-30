@@ -91,7 +91,7 @@ rc=$?
 # Use --preserve with NO fallback: falling back to a non-preserve extract used to
 # silently reset every mtime (masking preserve regressions). A preserve failure
 # must surface as a failing mtime/xattr check below, not be hidden.
-"$BIN" "$W/a.db" extract "$OUT" --preserve >/dev/null 2>&1
+"$BIN" "$W/a.db" extract "$OUT" --preserve > "$W/extract.log" 2>&1
 
 # ── checks ───────────────────────────────────────────────────────────────
 echo "== names & content =="
@@ -105,7 +105,15 @@ cmp -s "$SRC/a/b/c/d/deep.txt" "$OUT/a/b/c/d/deep.txt" && ok "deep nesting" || b
 
 echo "== symlinks =="
 [ -L "$OUT/rel_link" ] && [ "$(readlink "$OUT/rel_link")" = "plain.txt" ] && ok "relative symlink target" || bad "relative symlink (is-link=$([ -L "$OUT/rel_link" ] && echo y||echo n) target='$(readlink "$OUT/rel_link" 2>/dev/null)')"
-[ -L "$OUT/abs_link" ] && [ "$(readlink "$OUT/abs_link")" = "/etc/hostname" ] && ok "absolute symlink target" || bad "absolute symlink target='$(readlink "$OUT/abs_link" 2>/dev/null)'"
+# INTENTIONAL POLICY (extract security guard in HEAD): symlink targets that are
+# absolute or contain '..' are REFUSED at extract (extract-escape protection).
+# The link must still be ARCHIVED — extract sees it and warns — but must never
+# be planted on disk. (The old expectation predated the guard.)
+abs_archived=0
+grep -q 'refusing symlink with unsafe target' "$W/extract.log" && abs_archived=1
+{ [ "$abs_archived" = 1 ] && [ ! -L "$OUT/abs_link" ]; } \
+  && ok "absolute symlink archived; extract refuses it (security policy)" \
+  || bad "absolute symlink handling (archived=$abs_archived on-disk=$([ -L "$OUT/abs_link" ] && echo link || echo absent))"
 [ -L "$OUT/dangling_link" ] && [ "$(readlink "$OUT/dangling_link")" = "does_not_exist" ] && ok "dangling symlink preserved" || bad "dangling symlink"
 
 echo "== hardlinks =="
@@ -163,11 +171,25 @@ else
 fi
 
 echo "== dedup =="
-phys=$("$BIN" "$W/a.db" status 2>/dev/null | grep -i "Physical" | grep -oE "[0-9]+" | head -1)
-# Two identical 500k files: physical (deduped) storage should be ~one copy, not two.
-if [ -n "$phys" ]; then
-    [ "$phys" -lt 900000 ] && ok "identical files deduped (physical=${phys} < 2 copies)" \
-        || bad "no dedup: physical=${phys} (~two copies of 500k stored)"
+# Prove dedup with a PAIRED archive, independent of the rest of the tree:
+# one.db stores the content ONCE (one file), two.db stores it twice — physical
+# (deduped) storage must not grow by a copy. (The old absolute threshold was
+# meaningless: the same archive also holds sparse.bin's 1 MiB of real stored
+# zero bytes, which alone blows any 500k-based limit.)
+DW="$W/dedup"; mkdir -p "$DW/one" "$DW/two"
+cp "$SRC/dup1.bin" "$DW/one/"
+cp "$SRC/dup1.bin" "$DW/two/f1.bin"; cp "$SRC/dup2.bin" "$DW/two/f2.bin"
+"$BIN" "$DW/one.db" init >/dev/null 2>&1
+"$BIN" "$DW/two.db" init >/dev/null 2>&1
+(cd "$DW/one" && "$BIN" "$DW/one.db" backup . >/dev/null 2>&1)
+(cd "$DW/two" && "$BIN" "$DW/two.db" backup . >/dev/null 2>&1)
+p1=$("$BIN" "$DW/one.db" status 2>/dev/null | grep -i "Physical" | grep -oE "[0-9]+" | head -1)
+p2=$("$BIN" "$DW/two.db" status 2>/dev/null | grep -i "Physical" | grep -oE "[0-9]+" | head -1)
+if [ -n "$p1" ] && [ -n "$p2" ]; then
+    growth=$((p2 - p1))
+    [ "${growth#-}" -lt 1000 ] \
+        && ok "identical files deduped (second copy adds ${growth} B physical)" \
+        || bad "no dedup: physical one=$p1 two=$p2"
 else
     echo "  [skip] could not read physical size"
 fi

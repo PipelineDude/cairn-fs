@@ -63,6 +63,7 @@ async fn setup_engine() -> (CairnEngine, TempDir, opendal::Operator) {
         last_index_hash: Default::default(),
         no_comp_ext: vec!["jpg".to_string(), "zip".to_string()],
         write_locks: DashMap::new(),
+        open_files: std::sync::Arc::new(dashmap::DashMap::new()),
         decrypted_chunk_cache: Arc::new(Mutex::new(LruCache::new(
             std::num::NonZeroUsize::new(100).unwrap(),
         ))),
@@ -225,4 +226,106 @@ async fn b04_corrupt_manifest_is_rejected_on_restore() {
     )
     .await;
     assert!(res.is_err(), "corrupt manifest must fail the restore");
+}
+
+// ── P1 #13 (fleet review 2026-11-29): restore must pick the NEWEST revision
+// across backends, not the first that decrypts; disagreement at the same
+// revision is fatal.
+
+/// Build a valid meta/archive.db.enc envelope around an arbitrary manifest.
+fn craft_index_blob(
+    crypto: &cairn_seal::CryptoCtx,
+    mf: &cairn_core::Manifest,
+) -> Vec<u8> {
+    let json = serde_json::to_vec(mf).unwrap();
+    let sealed = crypto.seal_chunk(&json, Some("none")).unwrap();
+    let wk = &sealed.wrapped_key;
+    let algo = sealed.cipher_algo.as_bytes();
+    let mut d = Vec::new();
+    d.extend_from_slice(&(wk.len() as u16).to_le_bytes());
+    d.extend_from_slice(wk);
+    d.push(sealed.comp_type);
+    d.push(algo.len() as u8);
+    d.extend_from_slice(algo);
+    d.extend_from_slice(&sealed.ciphertext);
+    d
+}
+
+fn manifest_with(hash: &str, rev: u64) -> cairn_core::Manifest {
+    cairn_core::Manifest {
+        chunks: vec![cairn_core::ManifestChunk {
+            hash: hash.to_string(),
+            wrapped_key: vec![1, 2, 3],
+            comp_type: 0,
+            cipher_algo: "none".to_string(),
+        }],
+        push_revision: rev,
+        archive_id: "test-archive".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn p13_restore_picks_newest_revision_across_backends() {
+    let (engine, _dir, op_a) = setup_engine().await;
+    make_and_write(&engine, "v1.bin", b"first generation").await;
+    engine.sync_index_to_cloud().await.unwrap(); // generation 1
+    let rev1_blob = op_a.read("meta/archive.db.enc").await.unwrap().to_vec();
+
+    // A lagging clone keeps generation 1 forever.
+    let op_b = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+    op_b.write("meta/archive.db.enc", rev1_blob).await.unwrap();
+
+    // Generation 2 lands on op_a only.
+    make_and_write(&engine, "v2.bin", b"second generation").await;
+    engine.sync_index_to_cloud().await.unwrap();
+
+    // Restore with the STALE backend listed FIRST: pre-#13 the first
+    // decryptable manifest won and generation 2 silently rolled back.
+    let ops = vec![op_b, op_a];
+    let fresh = tempfile::tempdir().unwrap();
+    let dst_db = fresh.path().join("r.db").to_string_lossy().to_string();
+    let cache = fresh.path().join("c").to_string_lossy().to_string();
+    cairn_core::restore_index_from_cloud(&ops, &engine.crypto, &dst_db, &cache, "1")
+        .await
+        .expect("restore must succeed");
+
+    let db2 = cairn_index::Db::new(&dst_db, None).unwrap();
+    let names: Vec<String> = db2
+        .list_dentries(1)
+        .unwrap()
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .collect();
+    assert!(names.iter().any(|n| n == "v2.bin"),
+        "restored index must be the NEWEST generation, got {names:?}");
+    assert!(names.iter().any(|n| n == "v1.bin"));
+}
+
+#[tokio::test]
+async fn p13_same_revision_disagreement_is_fatal() {
+    let (engine, _dir, op_a) = setup_engine().await;
+    let op_b = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+
+    // Two DIFFERENT manifests published at the SAME revision.
+    op_a.write("meta/archive.db.enc", craft_index_blob(&engine.crypto, &manifest_with("aaa", 42)))
+        .await
+        .unwrap();
+    op_b.write("meta/archive.db.enc", craft_index_blob(&engine.crypto, &manifest_with("bbb", 42)))
+        .await
+        .unwrap();
+
+    let fresh = tempfile::tempdir().unwrap();
+    let dst_db = fresh.path().join("r.db").to_string_lossy().to_string();
+    let cache = fresh.path().join("c").to_string_lossy().to_string();
+    let res = cairn_core::restore_index_from_cloud(
+        &[op_a, op_b],
+        &engine.crypto,
+        &dst_db,
+        &cache,
+        "1",
+    )
+    .await;
+    let err = res.err().expect("same-revision disagreement must fail the restore");
+    let msg = err.to_string();
+    assert!(msg.contains("DISAGREE"), "unexpected error: {msg}");
 }

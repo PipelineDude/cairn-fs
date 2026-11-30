@@ -304,7 +304,9 @@ pub struct CryptoCtx {
     /// one per unique chunk key.
     kek: parking_lot::Mutex<Option<zeroize::Zeroizing<[u8; 32]>>>,
     /// Freshly generated KEK envelope awaiting persistence (see [`Self::wrapped_kek`]).
-    pending_wrapped_kek: Option<zeroize::Zeroizing<Vec<u8>>>,
+    /// P2 #32: a Mutex (like every other secret here) so `zeroize_keys()` can
+    /// scrub it; the getter clones the small envelope.
+    pending_wrapped_kek: parking_lot::Mutex<Option<zeroize::Zeroizing<Vec<u8>>>>,
     comp_level: i32,
     comp_min_ratio: i32,
     pub comp_algo: String,
@@ -482,7 +484,7 @@ impl CryptoCtx {
             passphrase: parking_lot::Mutex::new(None),
             priv_key: parking_lot::Mutex::new(parsed_priv),
             kek: parking_lot::Mutex::new(None),
-            pending_wrapped_kek: None,
+            pending_wrapped_kek: parking_lot::Mutex::new(None),
             comp_level,
             comp_min_ratio,
             comp_algo,
@@ -579,7 +581,7 @@ impl CryptoCtx {
             passphrase: parking_lot::Mutex::new(Some(passphrase)),
             priv_key: parking_lot::Mutex::new(None),
             kek: parking_lot::Mutex::new(Some(kek)),
-            pending_wrapped_kek,
+            pending_wrapped_kek: parking_lot::Mutex::new(pending_wrapped_kek),
             comp_level,
             comp_min_ratio,
             comp_algo,
@@ -597,8 +599,8 @@ impl CryptoCtx {
     /// The freshly generated KEK envelope to persist in the archive config —
     /// `Some` only when [`Self::new_symmetric`] was called without an existing
     /// one. Persist it BEFORE writing any data.
-    pub fn wrapped_kek(&self) -> Option<&[u8]> {
-        self.pending_wrapped_kek.as_ref().map(|v| v.as_ref())
+    pub fn wrapped_kek(&self) -> Option<Vec<u8>> {
+        self.pending_wrapped_kek.lock().as_ref().map(|v| v.to_vec())
     }
 
     /// The recipient (public key) this context encrypts to — `Some` in
@@ -622,6 +624,10 @@ impl CryptoCtx {
         *self.priv_key.lock() = None;
         *self.dedup_secret.lock() = None;
         *self.kek.lock() = None;
+        // P2 #32: the pending KEK envelope is a secret too — without this,
+        // zeroize_keys() left the fresh wrapped-KEK blob in RAM after
+        // shutdown. Assigning None drops the Zeroizing, which zeroes it.
+        *self.pending_wrapped_kek.lock() = None;
         // the passphrase is the *root* secret for a symmetric
         // archive. Clearing it under the same lock the other secrets use so a
         // `zeroize_keys()` call is atomic w.r.t. any in-flight KEK unwrap.
@@ -632,6 +638,17 @@ impl CryptoCtx {
         // ~1 MB of plaintext keys survives in the sym_key_cache after all
         // other secrets are zeroized.
         self.sym_key_cache.lock().clear();
+    }
+
+    /// Re-wrap an already-sealed chunk-key record under the archive's own key.
+    /// Shared-dedup stores keep the DOMAIN-wrapped record in the index; re-wrapping
+    /// at write time means an archive can still decrypt its own chunks after the
+    /// domain secret is lost or rotated (fleet review 2026-11-29, P0 #3).
+    pub fn rewrap_sealed_record_with_archive_key(
+        &self,
+        sealed_record: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.encrypt_blob(sealed_record)
     }
 
     pub fn encrypt_blob(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
@@ -1349,7 +1366,7 @@ mod tests {
             passphrase: parking_lot::Mutex::new(None),
             priv_key: parking_lot::Mutex::new(priv_key),
             kek: parking_lot::Mutex::new(None),
-            pending_wrapped_kek: None,
+            pending_wrapped_kek: parking_lot::Mutex::new(None),
             comp_level: 3,
             comp_min_ratio: 0,
             comp_algo: "zstd".to_string(),

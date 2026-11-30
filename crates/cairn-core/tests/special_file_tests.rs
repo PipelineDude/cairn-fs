@@ -61,6 +61,7 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
         last_index_hash: Default::default(),
         no_comp_ext: vec!["jpg".to_string(), "zip".to_string()],
         write_locks: DashMap::new(),
+        open_files: std::sync::Arc::new(dashmap::DashMap::new()),
         decrypted_chunk_cache: Arc::new(Mutex::new(LruCache::new(
             std::num::NonZeroUsize::new(100).unwrap(),
         ))),
@@ -508,17 +509,17 @@ async fn test_f19_incomplete_backup_marker_fails_verify() {
     engine.fsync(req.clone(), ino, 0, false).await.unwrap();
 
     // A complete file verifies clean.
-    assert_eq!(engine.verify_all().await.unwrap(), (1, 0));
+    assert_eq!(engine.verify_all().await.unwrap(), (1, 0, 0));
 
     // Marked in-progress (killed mid-backup) → NOT restorable.
     engine.db.mark_file_incomplete(ino).unwrap();
     assert_eq!(
         engine.verify_all().await.unwrap(),
-        (0, 1),
+        (0, 1, 0),
         "marked-incomplete file must fail verify"
     );
 
     // Cleared (resumed backup completed) → green again.
     engine.db.clear_file_incomplete(ino).unwrap();
-    assert_eq!(engine.verify_all().await.unwrap(), (1, 0));
+    assert_eq!(engine.verify_all().await.unwrap(), (1, 0, 0));
 }

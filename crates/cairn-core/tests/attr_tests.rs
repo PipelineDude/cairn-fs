@@ -61,6 +61,7 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
         last_index_hash: Default::default(),
         no_comp_ext: vec!["jpg".to_string(), "zip".to_string()],
         write_locks: DashMap::new(),
+        open_files: std::sync::Arc::new(dashmap::DashMap::new()),
         decrypted_chunk_cache: Arc::new(Mutex::new(LruCache::new(
             std::num::NonZeroUsize::new(100).unwrap(),
         ))),
@@ -858,7 +859,7 @@ async fn test_extract_matching_counts_unsafe_dentry_without_aborting() {
     let req = Request::default();
 
     // A regular file that the glob selects.
-    let good = engine
+    let _good = engine
         .mknod(req.clone(), 1, OsStr::new("good.txt"), 0o100644, 0)
         .await
         .unwrap();

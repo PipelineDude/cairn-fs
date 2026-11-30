@@ -1,0 +1,82 @@
+[package]
+name = "cairn-fuzz"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+cairn-seal = { path = "../crates/cairn-seal" }
+cairn-store = { path = "../crates/cairn-store" }
+zstd = "0.13"
+lz4_flex = "0.13.1"
+blake3 = "1.8"
+cairn-core = { path = "../crates/cairn-core" }
+cairn-index = { path = "../crates/cairn-index" }
+secrecy = "0.10.3"
+tokio = { version = "1.32", features = ["rt", "rt-multi-thread", "fs", "sync", "time", "macros"] }
+
+[[bin]]
+name = "fuzz_parse_sealed_record"
+path = "fuzz_targets/fuzz_parse_sealed_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_zstd_decode"
+path = "fuzz_targets/fuzz_zstd_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lz4_decode"
+path = "fuzz_targets/fuzz_lz4_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_fingerprint_secret"
+path = "fuzz_targets/fuzz_fingerprint_secret.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_stable_hash"
+path = "fuzz_targets/fuzz_stable_hash.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_blake3"
+path = "fuzz_targets/fuzz_blake3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_zstd_encode"
+path = "fuzz_targets/fuzz_zstd_encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_inline_container"
+path = "fuzz_targets/fuzz_inline_container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dentry_name"
+path = "fuzz_targets/fuzz_dentry_name.rs"
+test = false
+doc = false
+bench = false

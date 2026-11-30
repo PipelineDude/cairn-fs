@@ -246,6 +246,15 @@ pub struct CairnEngine {
         dashmap::DashMap<u64, std::sync::Arc<tokio::sync::Mutex<crate::FileWriteState>>>,
     >,
     pub write_locks: dashmap::DashMap<u64, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    /// Refcount of open file handles per inode as `(open_count, write_open_count)`.
+    /// Mirrors the FUSE handle lifecycle: `open()` increments, `release()`
+    /// decrements. fh is always 0, so multiple `open()`s on one inode share a
+    /// handle — the old code dropped the shared `write_buffers` state on the
+    /// *first* `release()`, letting a second still-open writer keep writing into
+    /// a freshly-recreated state (digest-chain loss, and under cloud-storage a
+    /// cleared write lock while another writer was still active). See p1_16.
+    #[cfg_attr(not(feature = "cloud-storage"), allow(dead_code))]
+    pub open_files: std::sync::Arc<dashmap::DashMap<u64, (u32, u32)>>,
     pub decrypted_chunk_cache:
         std::sync::Arc<tokio::sync::Mutex<lru::LruCache<String, zeroize::Zeroizing<Vec<u8>>>>>,
     /// Tracks total bytes across all write buffers for backpressure.
@@ -588,8 +597,12 @@ impl CairnEngine {
             temp.path().join("manifest.json"),
             serde_json::to_vec(&manifest)?,
         )?;
-        let temp_path = temp.keep();
-        std::fs::rename(&temp_path, destination)
+        // Keep the TempDir guard alive through the final rename: on any error
+        // after this point the guard drops and removes the temp tree, so a
+        // failed publish leaves no `.cairn-export-*` residue in the archive.
+        // After a successful rename the source path is gone, so the drop is a
+        // no-op; every error path after temp creation auto-deletes via drop.
+        std::fs::rename(temp.path(), destination)
             .map_err(|e| anyhow::anyhow!("publish bundle failed: {e}"))?;
         Ok(())
     }
@@ -681,9 +694,23 @@ impl CairnEngine {
                 )? {
                     return Ok(pt);
                 }
-                anyhow::bail!(
+                // P0 #3 fallback: since 9d104c9+fix the index row may carry the
+                // sealed record re-wrapped with THIS archive's key. If the
+                // domain path failed (domain secret rotated/lost) and the
+                // archive-key path succeeds, serve it; otherwise surface the
+                // original domain error (SH-6).
+                let dom_err = anyhow::anyhow!(
                     "domain-flagged chunk {object_id} did not decrypt through the domain path"
                 );
+                match self.crypto.decrypt_sealed_chunk(ciphertext, wrapped_key) {
+                    Ok(pt) => {
+                        tracing::warn!(
+                            "chunk {object_id} decrypted via archive-key fallback (domain path failed)"
+                        );
+                        return Ok(pt);
+                    }
+                    Err(_) => return Err(dom_err),
+                }
             }
         }
         self.crypto.decrypt_sealed_chunk(ciphertext, wrapped_key)
@@ -759,6 +786,17 @@ impl CairnEngine {
         } else {
             holder_id
         };
+        // P1 #11 (fleet review 2026-11-29): opening the archive refreshes its
+        // heartbeat in the domain store, so age-based stale-holder reclaim
+        // sees an idle-but-alive archive as alive. Non-fatal: the two-phase
+        // stale logic (mark first, drop only past 2x) is the safety net.
+        if let Err(e) = cairn_store::shared_dedup::touch_holder_heartbeat(
+            &store_dir,
+            &expected,
+            &holder_id,
+        ) {
+            tracing::warn!("shared-dedup: heartbeat refresh failed: {e}");
+        }
         Ok(Some(cairn_cdc::shared::SharedDedupConfig {
             records_dir: store_dir,
             domain_id,
@@ -771,6 +809,23 @@ impl CairnEngine {
     pub(crate) fn to_eio(e: impl std::fmt::Display) -> std::io::Error {
         tracing::error!("EIO: {e}");
         std::io::Error::from_raw_os_error(libc::EIO)
+    }
+
+    /// P2 #26 (audit follow-up): `spawn_blocking(..).await` yields
+    /// `Result<Result<T, DB>, JoinError>`. Inspecting only the outer layer with
+    /// `if let Err(_)` treats a DB failure (`Ok(Err(_))`) as success — the
+    /// silent-corruption path #26 was supposed to close. Flatten both layers
+    /// into one io::Result, mapping either failure to EIO.
+    pub(crate) fn flatten_db_task<T, E, J>(r: Result<Result<T, E>, J>) -> std::io::Result<T>
+    where
+        E: std::fmt::Display,
+        J: std::fmt::Display,
+    {
+        match r {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(Self::to_eio(e)),
+            Err(e) => Err(Self::to_eio(e)),
+        }
     }
 
     /// Flush and shrink an in-memory write buffer, updating the global byte counter.
@@ -816,6 +871,7 @@ impl CairnEngine {
             no_comp_ext,
             write_buffers: std::sync::Arc::new(dashmap::DashMap::new()),
             write_locks: dashmap::DashMap::new(),
+            open_files: std::sync::Arc::new(dashmap::DashMap::new()),
             decrypted_chunk_cache: std::sync::Arc::new(tokio::sync::Mutex::new(
                 lru::LruCache::new(
                     std::num::NonZeroUsize::new(256).unwrap_or_else(|| unreachable!()),
@@ -853,6 +909,7 @@ impl CairnEngine {
             no_comp_ext: self.no_comp_ext.clone(),
             write_buffers: std::sync::Arc::new(dashmap::DashMap::new()),
             write_locks: dashmap::DashMap::new(),
+            open_files: std::sync::Arc::new(dashmap::DashMap::new()),
             decrypted_chunk_cache: std::sync::Arc::new(tokio::sync::Mutex::new(
                 lru::LruCache::new(
                     std::num::NonZeroUsize::new(16).unwrap_or_else(|| unreachable!()),
@@ -1455,6 +1512,16 @@ impl CairnEngine {
                     tracing::debug!(
                         "store_write_digest: read-based digest unavailable for ino {ino}: {e}"
                     );
+                    // P1 #16 (fleet review 2026-11-29): NEVER leave a previously
+                    // published digest standing over mutated content — verify
+                    // would then either flag false corruption (fresh bytes vs a
+                    // stale expectation) or bind nothing at all. Demote to an
+                    // explicit pending state instead.
+                    if let Err(e2) = self.db.mark_digest_pending(ino) {
+                        tracing::warn!(
+                            "store_write_digest: failed to mark digest pending for ino {ino}: {e2}"
+                        );
+                    }
                     return Ok(());
                 }
             }
@@ -1473,6 +1540,16 @@ impl CairnEngine {
                     tracing::debug!(
                         "store_write_digest: read-based digest unavailable for ino {ino}: {e}"
                     );
+                    // P1 #16 (fleet review 2026-11-29): NEVER leave a previously
+                    // published digest standing over mutated content — verify
+                    // would then either flag false corruption (fresh bytes vs a
+                    // stale expectation) or bind nothing at all. Demote to an
+                    // explicit pending state instead.
+                    if let Err(e2) = self.db.mark_digest_pending(ino) {
+                        tracing::warn!(
+                            "store_write_digest: failed to mark digest pending for ino {ino}: {e2}"
+                        );
+                    }
                     return Ok(());
                 }
             }
@@ -1861,12 +1938,23 @@ pub async fn restore_index_from_cloud(
     tracing::info!("Downloading index database backup from S3...");
     let s3_path = "meta/archive.db.enc";
 
-    // Try each operator until one yields a blob that both reads AND decrypts.
-    // A compromised first backend must not be able to abort the restore by
-    // returning bytes that fail AEAD (the remaining backends may still be good).
-    let mut manifest_bytes = None;
-    let mut chosen_data: Option<Vec<u8>> = None;
-    for op in operators {
+    // P1 #13 (fleet review 2026-11-29): do NOT stop at the first backend that
+    // reads AND decrypts. A lagging or compromised backend serving an older
+    // but perfectly valid index would win the race and silently roll the
+    // metadata back to a previous generation (all chunks still exist, so the
+    // restore "succeeds" while fresh files vanish). Decrypt EVERY backend,
+    // then pick the highest Manifest.push_revision (the same monotonic revision
+    // `pull` already anti-replay-gates against the local sidecar), and hard-
+    // error when backends at the same revision disagree — that is a split-brain
+    // or active attack and must not be resolved silently.
+    struct Candidate {
+        op: usize,
+        revision: u64,
+        archive_id: String,
+        manifest_bytes: Vec<u8>,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for (oi, op) in operators.iter().enumerate() {
         let d = match op.read(s3_path).await {
             Ok(d) => d.to_vec(),
             Err(e) => {
@@ -1904,9 +1992,21 @@ pub async fn restore_index_from_cloud(
         let ciphertext = &d[2 + wk_len + 2 + algo_len..];
         match crypto.decrypt_sealed_chunk(ciphertext, wrapped_key) {
             Ok(mb) => {
-                manifest_bytes = Some(mb);
-                chosen_data = Some(d);
-                break;
+                let mf: crate::Manifest = match serde_json::from_slice(&mb) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        tracing::warn!(
+                            "restore_index_from_cloud: manifest parse failed on this backend, trying the next: {e}"
+                        );
+                        continue;
+                    }
+                };
+                candidates.push(Candidate {
+                    op: oi,
+                    revision: mf.push_revision,
+                    archive_id: mf.archive_id,
+                    manifest_bytes: mb.to_vec(),
+                });
             }
             Err(e) => {
                 tracing::warn!(
@@ -1917,20 +2017,38 @@ pub async fn restore_index_from_cloud(
         }
     }
 
-    let manifest_bytes = manifest_bytes.ok_or_else(|| {
-        anyhow::anyhow!("Failed to download/decrypt index backup from any S3 operator")
-    })?;
-    let data = chosen_data.unwrap();
-    // Re-parse (already validated) for the rest of the flow; reuse d.
-    let wk_len = u16::from_le_bytes([data[0], data[1]]) as usize;
-    let _comp_type = data[2 + wk_len];
-    let algo_len = data[2 + wk_len + 1] as usize;
-    let algo_bytes = &data[2 + wk_len + 2..2 + wk_len + 2 + algo_len];
-    let _cipher_algo = String::from_utf8(algo_bytes.to_vec())
-        .map_err(|_| anyhow::anyhow!("Invalid cipher algo in backup"))?;
-    let ciphertext = &data[2 + wk_len + 2 + algo_len..];
-    let _ = ciphertext; // already decrypted above
-    let _ = _comp_type;
+    if candidates.is_empty() {
+        anyhow::bail!("Failed to download/decrypt index backup from any S3 operator");
+    }
+    let best_rev = candidates.iter().map(|c| c.revision).max().unwrap();
+    for c in candidates.iter().filter(|c| c.revision < best_rev) {
+        tracing::warn!(
+            "restore_index_from_cloud: backend #{} served an OLDER index (revision {} < {}) — ignoring it",
+            c.op,
+            c.revision,
+            best_rev
+        );
+    }
+    let top: &Candidate = candidates.iter().find(|c| c.revision == best_rev).unwrap();
+    for c in candidates.iter().filter(|c| c.revision == best_rev) {
+        if c.manifest_bytes != top.manifest_bytes || c.archive_id != top.archive_id {
+            anyhow::bail!(
+                "restore_index_from_cloud: backends #{} and #{} DISAGREE on index revision {} \
+                 (different manifests for the same revision) — refusing to choose; \
+                 investigate the cloud backends before restoring",
+                top.op,
+                c.op,
+                best_rev
+            );
+        }
+    }
+    if candidates.len() > 1 && top.revision == 0 {
+        tracing::warn!(
+            "restore_index_from_cloud: index revision is 0 (pre-push_revision archive) — \
+             stale-backend detection is unavailable for this archive"
+        );
+    }
+    let manifest_bytes = top.manifest_bytes.clone();
     let manifest: crate::Manifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| anyhow::anyhow!("Failed to parse index manifest: {e}"))?;
 
@@ -3596,6 +3714,10 @@ impl CairnEngine {
             name
         );
         let name_str = name.to_string_lossy();
+        // P2 #20: an API caller may pass a bare perm mode with no file-type
+        // bits; such an inode is invisible to list_regular_files/verify_all/gc.
+        // FUSE always sends S_IFMT, so this only normalizes direct API calls.
+        let mode = if mode & libc::S_IFMT == 0 { mode | libc::S_IFREG } else { mode };
         // keep the kernel's full mode (S_IFMT + perm + special
         // bits). The previous `S_IFREG | (mode & 0o777)` silently turned
         // `mkfifo` / `mknod {b,c,s}` into regular files; `mkfifo` in a shell
@@ -3910,6 +4032,11 @@ impl CairnEngine {
     ) -> std::io::Result<EngineReplyEntry> {
         let name_str = name.to_string_lossy();
         let link_str = link.to_string_lossy();
+        // P2 #21: readlink gates targets > PATH_MAX on READ; gate at creation
+        // so an unreadable symlink can never be planted (API path).
+        if link_str.len() > 4096 {
+            return Err(std::io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        }
         // symlinks have a single permission set (lrwxrwxrwx is
         // the convention; the mode bits are never honored on the symlink
         // itself but `extract` and `mkdir` need the correct 0o7777 window to
@@ -3927,7 +4054,7 @@ impl CairnEngine {
             let g = req.gid;
             let s = link_str.len() as u64;
             let p = parent;
-            let n = name_key;
+            let n = name_key.clone();
             let enc = name_enc;
             move || db.insert_inode_with_dentry(mode, u, g, s, 1, 0, p, &n, enc.as_deref())
         })
@@ -3942,13 +4069,30 @@ impl CairnEngine {
                 // leaving readlink returning empty bytes — silent data corruption.
                 if link_bytes.len() <= INLINE_THRESHOLD {
                     let wrapped = self.wrap_inline(link_bytes).map_err(CairnEngine::to_eio)?;
-                    tokio::task::spawn_blocking({
+                    // P2 #26: a failure here previously collapsed to EIO while
+                    // the inode+dentry already existed — a dangling dentry.
+                    // Roll both back before returning.
+                    // Flatten BOTH layers: a DB error inside the task must not
+                    // be mistaken for success (audit follow-up to #26).
+                    let inline_res = Self::flatten_db_task(
+                        tokio::task::spawn_blocking({
+                            let db = self.db.clone();
+                            move || db.set_inline_data(ino, &wrapped)
+                        })
+                        .await,
+                    );
+                    if let Err(_e) = inline_res {
                         let db = self.db.clone();
-                        move || db.set_inline_data(ino, &wrapped)
-                    })
-                    .await
-                    .map_err(CairnEngine::to_eio)?
-                    .map_err(CairnEngine::to_eio)?;
+                        let name_key = name_key.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = db.delete_dentry(parent, &name_key);
+                            let _ = db.delete_inode(ino);
+                        })
+                        .await
+                        .map_err(CairnEngine::to_eio)
+                        .map_err(CairnEngine::to_eio);
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
                     // Bind the symlink target bytes to the H09 digest so snapshots
                     // and restore verification can authenticate it without the
                     // private key (the target is stored inline, already seen).
@@ -3957,12 +4101,37 @@ impl CairnEngine {
                         let _ = hasher.update(link_bytes);
                         hasher.finish()
                     };
-                    let db = self.db.clone();
-                    tokio::task::spawn_blocking(move || db.set_file_digest(ino, &digest.hash))
+                    // P2 #26: rollback the dangling dentry + inode on failure.
+                    let fd_res = {
+                        let db = self.db.clone();
+                        Self::flatten_db_task(
+                            tokio::task::spawn_blocking(move || {
+                                db.set_file_digest(ino, &digest.hash)
+                            })
+                            .await,
+                        )
+                    };
+                    if let Err(_e) = fd_res {
+                        let db = self.db.clone();
+                        let name_key = name_key.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = db.delete_dentry(parent, &name_key);
+                            let _ = db.delete_inode(ino);
+                        })
                         .await
-                        .map_err(CairnEngine::to_eio)?
-                        .map_err(CairnEngine::to_eio)?;
+                        .map_err(CairnEngine::to_eio)
+                        .map_err(CairnEngine::to_eio);
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
                 } else {
+                    // NOTE: unreachable today — INLINE_THRESHOLD is 4096 and
+                    // the #21 gate rejects targets > PATH_MAX, so no symlink
+                    // target can reach chunking.
+                    // Kept as defense-in-depth if either bound changes;
+                    // failure paths here still leak the created
+                    // inode+dentry (rollback lives only in the inline
+                    // branch). If this branch ever becomes reachable,
+                    // extend the #26 rollback.
                     // propagate a chunking/upload failure instead of
                     // silently swallowing it. This chunked branch previously used
                     // `if let Ok(chunks) = …` with no `else`, so a store/upload/encrypt
@@ -4359,7 +4528,53 @@ impl CairnEngine {
                 state.digest = Some(crate::hashing::FileHasher::new());
             }
         }
+        // fh is always 0, so two open()s on one inode share a single handle:
+        // refcount it so a second release() does not drop the shared
+        // write_buffers state beneath a still-open writer (p1_16).
+        {
+            let for_write = flags & 3 != libc::O_RDONLY as u32;
+            self.open_files
+                .entry(ino)
+                .and_modify(|(c, w)| {
+                    *c += 1;
+                    if for_write {
+                        *w += 1;
+                    }
+                })
+                .or_insert((1, if for_write { 1 } else { 0 }));
+        }
         Ok((0, 0))
+    }
+
+    /// One release() of the per-inode open-handle refcount. Returns
+    /// `(remaining_open_count, remaining_write_open_count)` after decrementing
+    /// (saturating) the open count and, when the released handle was opened for
+    /// writing, the write-open count. A missing entry means there was never a
+    /// matching open() — treated as (0, 0), the 'last handle' semantics the old
+    /// code assumed. Removes the entry once the open count hits zero.
+    fn release_open_file(&self, _ino: u64, released_was_write: bool) -> (u32, u32) {
+        if self.open_files.get(&_ino).is_none() {
+            return (0, 0);
+        }
+        self.open_files
+            .entry(_ino)
+            .and_modify(|(c, w)| {
+                *c = c.saturating_sub(1);
+                if released_was_write {
+                    *w = w.saturating_sub(1);
+                }
+            });
+        let (remaining_open, remaining_write) = match self.open_files.get(&_ino) {
+            Some(e) => {
+                let (c, w) = *e;
+                (c, w)
+            }
+            None => (0, 0),
+        };
+        if remaining_open == 0 {
+            self.open_files.remove(&_ino);
+        }
+        (remaining_open, remaining_write)
     }
 
     pub async fn release(
@@ -4371,12 +4586,25 @@ impl CairnEngine {
         _lock_owner: u64,
         _flush: bool,
     ) -> std::io::Result<()> {
+        // Audit follow-up (P1 #16): a release is for ONE handle, and its access
+        // mode travels in `_flags` (the original open flags). The write-open
+        // count must only drop when a WRITE handle is released — releasing a
+        // read-only handle while a writer is still open used to zero the write
+        // count and clear the cloud write-lock under a live writer.
+        let released_is_write = _flags & 3 != libc::O_RDONLY as u32;
+        // `remaining_write` is only read under cloud-storage (to hold the cloud
+        // write-lock while other write handles remain), but it is part of the
+        // return value regardless.
+        #[cfg_attr(not(feature = "cloud-storage"), allow(unused_variables))]
+        let (remaining_open, remaining_write) =
+            self.release_open_file(_ino, released_is_write);
         self.meta_cache.remove(&_ino);
         tracing::trace!("cairn_core::release STARTED for ino {}", _ino);
         #[cfg(feature = "cloud-storage")]
         {
-            let is_write = _flags & 3 != libc::O_RDONLY as u32;
-            if is_write {
+            // Only clear the cloud write-lock when this is the LAST write
+            // handle — a still-open writer must keep the lock (p1_16).
+            if released_is_write && remaining_write == 0 {
                 if let Some(ref op) = self.op {
                     let lock_path = format!("locks/{_ino}.lock");
                     // a failed lock delete leaves a stale cloud write-lock, so
@@ -4400,6 +4628,17 @@ impl CairnEngine {
         // still resident (underflow → usize::MAX → permanent backpressure).
         let lock = self.get_write_lock(_ino);
         let _guard = lock.lock().await;
+
+        // Another open handle on this inode is still live, so the buffer must
+        // stay resident for it. fsync()/explicit-flush()/destroy() still persist
+        // it, so there is nothing to flush or remove here (p1_16).
+        if remaining_open > 0 {
+            drop(_guard);
+            drop(lock);
+            self.write_locks
+                .remove_if(&_ino, |_, l| std::sync::Arc::strong_count(l) == 1);
+            return Ok(());
+        }
 
         let mut flush_err: Option<std::io::Error> = None;
         // Capture the plaintext digest before the per-inode state is dropped:
@@ -4651,8 +4890,18 @@ impl CairnEngine {
             // must be recomputed (the logical size is unchanged). On a public-key-
             // only host the read-based recompute may be unavailable; in that
             // case we leave the digest stale rather than failing the operation.
+            // P1 (fleet review 2026-11-29, ISTA#28): the hole is ALREADY punched
+            // at this point — reaching here means we could decrypt the rows, so a
+            // digest recompute failure is an infrastructure fault, not a missing
+            // pub-only key. Swallowing it left a stale digest binding a mutated
+            // file (verify would later fail the whole file, but the operator
+            // learned about it only then). Fail loudly at operation time.
             if let Err(e) = self.store_file_digest(ino).await {
-                tracing::debug!("fallocate punch-hole digest unavailable for ino {ino}: {e}");
+                tracing::error!(
+                    "fallocate punch-hole: digest recompute FAILED for ino {ino}: {e} — \
+                     leaving with a stale digest binding; report as integrity-uncertain"
+                );
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
             }
             return Ok(());
         }
@@ -5221,7 +5470,20 @@ impl CairnEngine {
                                     let _ = tokio::fs::remove_file(&path).await;
                                 }
                             }
-                            tokio::fs::create_dir_all(&path).await?;
+                            // P1 (fleet review 2026-11-29): `?` aborted the WHOLE
+                            // extract on the first directory that could not be
+                            // created (read-only parent, name clash with an
+                            // existing file) — contradicting this function's own
+                            // "count and surface" policy used for every other
+                            // per-entry failure. Count and continue instead.
+                            if let Err(e) = tokio::fs::create_dir_all(&path).await {
+                                failures += 1;
+                                tracing::error!(
+                                    "extract: cannot create directory {path:?}: {e} — skipped, \
+                                     counted as a failure (its children will also fail)"
+                                );
+                                continue;
+                            }
                             if preserve_metadata {
                                 #[cfg(unix)]
                                 {
@@ -5765,7 +6027,30 @@ impl CairnEngine {
     }
 
     pub async fn read_file_all(&self, ino: u64) -> anyhow::Result<Option<Vec<u8>>> {
-        self.read_file_all_from_db(&self.db, ino).await
+        // read_file_all_from_db is a point-in-time snapshot of the DB and never
+        // sees bytes still resident in the per-inode write buffer (they have not
+        // been flushed yet). Overlay them here — the same read-overlay the FUSE
+        // read() path applies — so an un-fsync'd buffered write is visible. If the
+        // inode is absent (None) there is nothing to overlay.
+        let content = self.read_file_all_from_db(&self.db, ino).await?;
+        if let Some(arc) = self.write_buffers.get(&ino).map(|e| e.value().clone()) {
+            let state = arc.lock().await;
+            if !state.data.is_empty() {
+                if let Some(mut buf) = content {
+                    let need = state.start_offset as usize + state.data.len();
+                    const CAP: usize = 256 * 1024 * 1024; // same cap as read_file_all_from_db
+                    if need > CAP {
+                        anyhow::bail!("pending write buffer exceeds read cap");
+                    }
+                    if need > buf.len() {
+                        buf.resize(need, 0);
+                    }
+                    buf[state.start_offset as usize..need].copy_from_slice(&state.data);
+                    return Ok(Some(buf));
+                }
+            }
+        }
+        Ok(content)
     }
 
     /// H15: read the complete logical content of a file from the GIVEN
@@ -6180,7 +6465,16 @@ impl CairnEngine {
                 handles.push(tokio::spawn(async move {
                     let _permit = sem2.acquire().await;
                     for op in &ops {
-                        let _ = op.delete(&s3_path).await;
+                        // P1 (fleet review 2026-11-29): a failed cloud delete used
+                        // to be swallowed — the object stayed in the bucket forever
+                        // with no trace. Log loudly (not fatal: GC correctness does
+                        // not depend on it, cost hygiene does).
+                        if let Err(e) = op.delete(&s3_path).await {
+                            tracing::warn!(
+                                "gc: cloud delete failed for {hash_key}: {e} — orphan object \
+                                 may remain until bucket lifecycle sweep"
+                            );
+                        }
                     }
                     drop(_permit);
                 }));
@@ -6256,7 +6550,10 @@ impl CairnEngine {
     /// read key — this measures restorability, not just presence), streaming one
     /// chunk at a time, and checks the decrypted total equals the recorded size.
     /// Returns `(ok, bad)` and logs each bad file with the reason.
-    pub async fn verify_all(&self) -> anyhow::Result<(usize, usize)> {
+    /// Returns `(restorable, NOT_restorable, content_unbound)`.
+    /// content_unbound ⊂ restorable: files that pass structure+presence checks
+    /// but carry no content digest binding (P1 #16 pending state).
+    pub async fn verify_all(&self) -> anyhow::Result<(usize, usize, usize)> {
         let files = tokio::task::spawn_blocking({
             let db = self.db.clone();
             move || db.list_regular_files()
@@ -6280,6 +6577,20 @@ impl CairnEngine {
 
         let mut ok = 0usize;
         let mut bad = 0usize;
+        let mut unverified = 0usize;
+        // P1 #16: files whose content digest was demoted to pending (layout
+        // mutated on a pub-key-only host where no recompute is possible).
+        // verify_one still proves presence + structure binding; the whole-
+        // file content proof is unavailable and must be REPORTED, not hidden.
+        let pending: std::collections::HashSet<u64> = tokio::task::spawn_blocking({
+            let db = self.db.clone();
+            move || db.list_digest_pending()
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("spawn_blocking failed: {e}"))?
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
 
         for (ino, size) in files {
             if incomplete.contains(&ino) {
@@ -6295,7 +6606,20 @@ impl CairnEngine {
                 continue;
             }
             match self.verify_one(ino, size).await {
-                Ok(()) => ok += 1,
+                Ok(()) => {
+                    if pending.contains(&ino) {
+                        unverified += 1;
+                        let name = self
+                            .db
+                            .get_inode_name(ino)
+                            .unwrap_or_else(|_| format!("ino {ino}"));
+                        tracing::warn!(
+                            "verify: {name} (ino {ino}) structure+presence verified, content NOT \
+                             bound (digest pending — run verify on a host holding the private key)"
+                        );
+                    }
+                    ok += 1;
+                }
                 Err(e) => {
                     bad += 1;
                     let name = self
@@ -6308,14 +6632,34 @@ impl CairnEngine {
         }
 
         if bad > 0 {
-            tracing::error!("verify: {ok} file(s) OK, {bad} file(s) NOT restorable");
+            tracing::error!(
+                "verify: {ok} file(s) OK, {bad} file(s) NOT restorable, \
+                 {unverified} content-unbound (digest pending)"
+            );
+        } else if unverified > 0 {
+            tracing::warn!(
+                "verify: all {ok} file(s) restorable, but {unverified} lack a content \
+                 digest binding (pub-key-only writes; re-verify with the private key)"
+            );
         } else {
             tracing::info!("verify: all {ok} file(s) restorable");
         }
-        Ok((ok, bad))
+        Ok((ok, bad, unverified))
     }
 
     async fn verify_one(&self, ino: u64, size: u64) -> anyhow::Result<()> {
+        // P1 #10 (fleet review 2026-11-29): key-independent layout binding.
+        // The H09 content digest below re-hashes missing zero spans as zeros,
+        // so a deleted chunk row over former zeros passes it; the struct
+        // digest binds the exact rows/size and catches that regardless.
+        if let Some(stored) = self.db.get_struct_digest(ino)? {
+            if self.db.compute_struct_digest(ino)? != Some(stored) {
+                anyhow::bail!(
+                    "structure binding mismatch: the chunk layout of this file changed \
+                     after its last write (row lost, spliced, or size tampered)"
+                );
+            }
+        }
         // Inline files: the bytes are in the index, no chunks to resolve.
         // propagate a DB read error — verify must not silently treat an
         // unreadable inode as "0-byte / no inline" and PASS it as restorable.
@@ -6603,6 +6947,25 @@ impl CairnEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // P2 #26 audit follow-up: a DB error inside spawn_blocking arrives as
+    // `Ok(Err(..))`; the old `if let Err(_) = res` only caught a task panic
+    // (outer JoinError) and treated the DB failure as success.
+    #[test]
+    fn p2_26_task_db_error_is_not_success() {
+        let db_err: Result<Result<(), &'static str>, &'static str> = Ok(Err("db write failed"));
+        assert!(
+            CairnEngine::flatten_db_task(db_err).is_err(),
+            "inner DB error must map to EIO, not success"
+        );
+        let join_err: Result<Result<(), &'static str>, &'static str> = Err("task panicked");
+        assert!(
+            CairnEngine::flatten_db_task(join_err).is_err(),
+            "task panic must map to EIO"
+        );
+        let ok: Result<Result<u8, &'static str>, &'static str> = Ok(Ok(7));
+        assert_eq!(CairnEngine::flatten_db_task(ok).unwrap(), 7);
+    }
 
     #[test]
     fn test_statvfs_free_bytes_nul_path() {

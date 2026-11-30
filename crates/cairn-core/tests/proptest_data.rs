@@ -74,6 +74,7 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
         last_index_hash: Default::default(),
         no_comp_ext: vec!["jpg".to_string(), "zip".to_string()],
         write_locks: DashMap::new(),
+        open_files: std::sync::Arc::new(dashmap::DashMap::new()),
         decrypted_chunk_cache: Arc::new(Mutex::new(LruCache::new(
             std::num::NonZeroUsize::new(100).unwrap(),
         ))),
@@ -366,7 +367,7 @@ fn holes_read_identically_across_all_paths() {
         }
 
         // verify must accept all three holed files (0 unrestorable).
-        let (ok, bad) = engine.verify_all().await.unwrap();
+        let (ok, bad, _unverified) = engine.verify_all().await.unwrap();
         assert_eq!(bad, 0, "verify flagged a legitimate holed file");
         assert_eq!(ok, 3);
     });

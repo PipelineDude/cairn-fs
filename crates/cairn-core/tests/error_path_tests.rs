@@ -59,6 +59,7 @@ async fn setup_engine(max_file_size: u64) -> (CairnEngine, TempDir) {
         last_index_hash: Default::default(),
         no_comp_ext: vec![],
         write_locks: DashMap::new(),
+        open_files: std::sync::Arc::new(dashmap::DashMap::new()),
         decrypted_chunk_cache: Arc::new(Mutex::new(LruCache::new(
             std::num::NonZeroUsize::new(100).unwrap(),
         ))),
