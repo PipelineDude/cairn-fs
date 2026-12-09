@@ -1338,10 +1338,10 @@ REFS=$(printf '%s' "$UDOUT" | sed -E 's/.*out of ([0-9]+) live.*/\1/')
   || fail "34q: status hides dedup (line: ${UDOUT:-missing})"
 
 ###############################################################################
-# 35. Paranoid / Hostile Audit scenarios (P0/P1 — только из документации)
-#     Сценарии, где "успешная" операция приводит к потере / silent corruption
-#     / обходу заявленных гарантий (write-only, durability, snapshot+gc,
-#     append-only, key model). Добавлено на основе PARANOID_AUDIT_FINDINGS.md
+# 35. Paranoid / Hostile Audit scenarios (P0/P1 — from the documentation only)
+#     Scenarios where a "successful" operation causes loss / silent corruption
+#     / a bypass of the stated guarantees (write-only, durability, snapshot+gc,
+#     append-only, key model). Added from PARANOID_AUDIT_FINDINGS.md
 ###############################################################################
 echo "=== 35. Paranoid Hostile Audit scenarios ==="
 

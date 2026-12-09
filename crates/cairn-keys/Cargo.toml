@@ -3,7 +3,7 @@ name = "cairn-keys"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Cairn key tooling: generate age X25519 keypairs and split/combine the master secret into Shamir shares."
+description = "Cairn key tooling: generate hybrid ML-KEM-768 + X25519 post-quantum keypairs and split/combine the master secret into Shamir shares."
 license = "MIT"
 
 # Bin name kept as `gen_keys` so existing scripts / `cargo run --bin gen_keys` still work.
@@ -12,10 +12,13 @@ name = "gen_keys"
 path = "src/main.rs"
 
 [dependencies]
-age = "0.11.3"
 blahaj = "0.6.0"
 libc = "0.2"
 zeroize = "1.9.0"
+ml-kem = "0.2.3"
+x25519-dalek = "2"
+rand = "0.8"
+hex = "0.4"
 
 [dev-dependencies]
 tempfile = "3.27.0"

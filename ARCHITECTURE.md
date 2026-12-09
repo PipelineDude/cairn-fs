@@ -9,13 +9,13 @@ Cairn is a Cargo workspace. The binary is `cairn` (root `src/main.rs`, the CLI).
 
 | Crate | Responsibility |
 |---|---|
-| `cairn-seal`  | On-disk crypto format: age X25519 key-wrap, randomized AES-256-GCM / ChaCha20-Poly1305 chunk encryption, zstd/lz4 compression, keyed dedup identities. |
+| `cairn-seal`  | On-disk crypto format: hybrid ML-KEM-768 + X25519 post-quantum key-wrap (legacy age X25519 accepted), randomized AES-256-GCM / ChaCha20-Poly1305 chunk encryption, zstd/lz4 compression, keyed dedup identities. |
 | `cairn-index` | Metadata: SQLCipher store of inodes, dentries, the chunk map (`chunk_index`, `file_chunks`), xattrs and snapshots (r2d2 pool). |
 | `cairn-store` | Chunk storage read path (local `cacache` → S3/GCS fallback) and the shared `CloudOperator`. |
 | `cairn-cdc`   | Chunking + write pipeline: FastCDC, dedup lookup, per-chunk encrypt, and RAID upload to storage backends. |
 | `cairn-core`  | The filesystem engine: `CairnEngine` with read/write/RMW/flush, lookup/getattr/…, gc/scrub, snapshots, extract. |
 | `cairn-fuse`  | Thin fuse3 adapter (`CairnFs` wraps `cairn-core::CairnEngine` and implements `Filesystem` by delegation). |
-| `cairn-keys`  | `gen_keys` binary: age keypair generation + Shamir split/combine of the master secret. |
+| `cairn-keys`  | `gen_keys` binary: hybrid ML-KEM-768 + X25519 keypair generation + Shamir split/combine of the master secret. |
 
 Dependency direction is strictly downward: `main → cairn-fuse → cairn-core → {cdc, store, index} → seal`.
 
@@ -36,7 +36,7 @@ Dependency direction is strictly downward: `main → cairn-fuse → cairn-core �
    with a fresh random 256-bit key and random 96-bit nonce. The cipher is recorded per chunk; the nonce prefixes the
    ciphertext. A later default change does not break old backups.
 6. A `CSK02` record binds the per-chunk key to the cipher, compression, plaintext length/hash and ciphertext length/hash.
-   It is **wrapped with the age X25519 recipient** (`--pub-key`), or with the archive KEK in symmetric mode.
+   It is **wrapped with the hybrid ML-KEM-768 + X25519 recipient** (`--pub-key`; `CKH1` envelope) — or with the archive KEK in symmetric mode. Legacy age X25519 keys use the age envelope.
 7. The encrypted chunk is written to the local `cacache` store and, if configured, uploaded to S3/GCS (RAID-0/1/5/6/10
    across buckets). `push`, `daemon` and `backup` upload asynchronously in the background to unblock local writes
    (there is no separate flag). Chunk metadata (content hash, offset, wrapped key, cipher, compression type) is

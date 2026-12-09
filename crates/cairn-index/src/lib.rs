@@ -2529,7 +2529,7 @@ impl Db {
     // ── P1 #10: key-independent LAYOUT binding ──────────────────────────
     // The H09 content digest is blind to a deleted file_chunks row over
     // former zeros: `file_digest_from_spans` re-hashes the gap as zeros and
-    // the digest matches (fleet review ISTA#41). The struct digest binds the
+    // the digest matches (fleet review audit #41). The struct digest binds the
     // exact stored layout instead — size, inline blob, and every
     // (object_id, offset, plain_len, comp_type) row — and needs no key to
     // recompute. Every layout mutator rebinds it IN THE SAME TRANSACTION, so

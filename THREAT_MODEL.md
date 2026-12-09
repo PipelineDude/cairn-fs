@@ -9,7 +9,7 @@ envelope encryption**: you back up with only a *public* key, and reading require
 ## Assets
 - **Backed-up file contents** — confidentiality and integrity.
 - **Metadata** — file names, sizes, directory structure, timestamps.
-- **Secrets** — the age private key, `--password` (index; in symmetric mode also the data), and the per-archive
+- **Secrets** — the private key (hybrid ML-KEM-768 + X25519 for `cairn-pq-v1` keys; legacy age X25519 for old archives), `--password` (index; in symmetric mode also the data), and the per-archive
   dedup secret (auto-generated at `init`, stored in the encrypted config).
 
 ## Core guarantee

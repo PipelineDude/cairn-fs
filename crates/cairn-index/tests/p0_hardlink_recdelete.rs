@@ -1,6 +1,6 @@
-// P0 regression: рекурсивное удаление каталога (atomic_unlink enforce=false →
-// delete_inode_recursive_internal) не должно трогать ВНЕШНИЕ hardlink-и на
-// файлы внутри дерева: dentry, inode, nlink и чанки обязаны выжить.
+// P0 regression: recursive directory removal (atomic_unlink enforce=false →
+// delete_inode_recursive_internal) must NOT touch EXTERNAL hardlinks to
+// files inside the tree: the dentry, inode, nlink and chunks must survive.
 use cairn_index::Db;
 use tempfile::TempDir;
 
@@ -59,10 +59,10 @@ fn recursive_dir_delete_preserves_external_hardlink() {
     drop(conn);
     let fc = db.get_file_chunks(3).unwrap();
 
-    assert_eq!(d_left, 0, "dentry каталога удалена");
-    assert_eq!(hl_left, 1, "ВНЕШНИЙ hardlink обязан выжить");
-    assert_eq!(inode_left, 1, "inode обязан выжить (nlink>0)");
-    assert_eq!(nlink, 1, "nlink уменьшен на 1");
-    assert_eq!(chunks, 1, "чанки hardlink-файла обязаны остаться");
+    assert_eq!(d_left, 0, "the directory dentry was removed");
+    assert_eq!(hl_left, 1, "the EXTERNAL hardlink must survive");
+    assert_eq!(inode_left, 1, "the inode must survive (nlink>0)");
+    assert_eq!(nlink, 1, "nlink decremented by 1");
+    assert_eq!(chunks, 1, "the hardlink file's chunks must remain");
     assert_eq!(fc.len(), 1);
 }

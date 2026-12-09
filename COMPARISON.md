@@ -7,7 +7,7 @@ Written to answer one question: *when is Cairn the right choice, and when is it 
 
 | Property | restic | borg | kopia | bupstash | duplicity | **cairn** |
 |---|---|---|---|---|---|---|
-| **Write-only backup host** (host cannot read what it backed up) | ✗ symmetric repo key | ✗ symmetric | ✗ symmetric | ✅ put-key model | ✅ GPG public-key | ✅ age X25519 envelope |
+| **Write-only backup host** (host cannot read what it backed up) | ✗ symmetric repo key | ✗ symmetric | ✗ symmetric | ✅ put-key model | ✅ GPG public-key | ✅ hybrid ML-KEM-768 + X25519 envelope |
 | **Live mount** | read-only FUSE | read-only FUSE | read-only FUSE | ✗ none | ✗ none | ✅ **read/write** FUSE |
 | **Cross-provider redundancy** | ✗ (one repo = one backend) | ✗ | ✗ | ✗ | ✗ | ✅* RAID-0/1/5/6/10 across S3/GCS/Azure/FS with parity reconstruction + auto-heal |
 

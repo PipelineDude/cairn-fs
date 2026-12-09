@@ -4890,7 +4890,7 @@ impl CairnEngine {
             // must be recomputed (the logical size is unchanged). On a public-key-
             // only host the read-based recompute may be unavailable; in that
             // case we leave the digest stale rather than failing the operation.
-            // P1 (fleet review 2026-11-29, ISTA#28): the hole is ALREADY punched
+            // P1 (fleet review 2026-11-29, audit #28): the hole is ALREADY punched
             // at this point — reaching here means we could decrypt the rows, so a
             // digest recompute failure is an infrastructure fault, not a missing
             // pub-only key. Swallowing it left a stale digest binding a mutated

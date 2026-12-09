@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use age::x25519::Recipient;
 use anyhow::{Result, anyhow};
+use kem::{Decapsulate, Encapsulate};
+use ml_kem::kem::{DecapsulationKey, EncapsulationKey};
+use ml_kem::{Ciphertext, Encoded, EncodedSizeUser, MlKem768, MlKem768Params, SharedKey};
 use secrecy::ExposeSecret;
 use std::fs;
 use std::io::Read;
@@ -36,6 +39,132 @@ pub struct SealedChunk {
 /// segfaults on drop.
 pub struct ProtectedIdentity(pub age::x25519::Identity);
 
+/// Parsed archive public key: legacy age X25519 or the hybrid post-quantum key.
+pub enum PubKey {
+    Age(Recipient),
+    Hybrid(HybridPublicKey),
+}
+
+/// Parsed archive private key.
+pub enum PrivKey {
+    Age(ProtectedIdentity),
+    Hybrid(HybridPrivateKey),
+}
+
+/// Hybrid public key: an X25519 ephemeral-DH key plus an ML-KEM-768
+/// encapsulation key (FIPS 203). The encoded ML-KEM key is kept as bytes so the
+/// type stays `Send + Sync` and trivially cloneable.
+#[derive(Clone)]
+pub struct HybridPublicKey {
+    x25519: [u8; X25519_LEN],
+    mlkem_ek: Encoded<EncapsulationKey<MlKem768Params>>,
+}
+
+/// Hybrid private key. The ML-KEM decapsulation key zeroizes on drop; the
+/// X25519 scalar lives in a zeroizing container.
+pub struct HybridPrivateKey {
+    x25519: zeroize::Zeroizing<[u8; X25519_LEN]>,
+    mlkem_dk: DecapsulationKey<MlKem768Params>,
+}
+
+/// Stable, non-secret identifier of a hybrid public key (stored in the archive
+/// config, never the key itself).
+fn hybrid_public_id(pubkey: &HybridPublicKey) -> String {
+    let mut buf = Vec::with_capacity(X25519_LEN + MLKEM768_EK_LEN);
+    buf.extend_from_slice(&pubkey.x25519);
+    buf.extend_from_slice(pubkey.mlkem_ek.as_slice());
+    format!("{HYBRID_KEY_FORMAT}:{}", blake3::hash(&buf).to_hex())
+}
+
+/// Split a `cairn-pq-v1` key file into its two hex payload lines.
+fn parse_hybrid_lines(text: &str) -> Result<(&str, &str)> {
+    let mut lines = text.trim().lines();
+    let fmt = lines.next().unwrap_or("").trim();
+    if fmt != HYBRID_KEY_FORMAT {
+        anyhow::bail!("unsupported key format {fmt:?} (expected {HYBRID_KEY_FORMAT})");
+    }
+    let first = lines
+        .next()
+        .ok_or_else(|| anyhow!("truncated hybrid key file"))?
+        .trim();
+    let second = lines
+        .next()
+        .ok_or_else(|| anyhow!("truncated hybrid key file"))?
+        .trim();
+    Ok((first, second))
+}
+
+fn parse_public_key(text: &str) -> Result<PubKey> {
+    let t = text.trim();
+    if !t.starts_with(HYBRID_KEY_FORMAT) {
+        return Ok(PubKey::Age(
+            t.parse::<Recipient>()
+                .map_err(|e| anyhow!("Public key err: {e}"))?,
+        ));
+    }
+    let (x_hex, ek_hex) = parse_hybrid_lines(t)?;
+    let x = hex::decode(x_hex).map_err(|_| anyhow!("invalid X25519 public key (not hex)"))?;
+    let x: [u8; X25519_LEN] = x
+        .try_into()
+        .map_err(|_| anyhow!("invalid X25519 public key length"))?;
+    if x == [0u8; X25519_LEN] {
+        anyhow::bail!("invalid X25519 public key (all-zero point)");
+    }
+    let ek = hex::decode(ek_hex).map_err(|_| anyhow!("invalid ML-KEM public key (not hex)"))?;
+    let mlkem_ek: Encoded<EncapsulationKey<MlKem768Params>> =
+        Encoded::<EncapsulationKey<MlKem768Params>>::try_from(ek.as_slice())
+            .map_err(|_| anyhow!("invalid ML-KEM-768 encapsulation key length"))?;
+    Ok(PubKey::Hybrid(HybridPublicKey {
+        x25519: x,
+        mlkem_ek,
+    }))
+}
+
+fn parse_private_key(text: &str) -> Result<PrivKey> {
+    let t = text.trim();
+    if !t.starts_with(HYBRID_KEY_FORMAT) {
+        let identity = t
+            .parse::<age::x25519::Identity>()
+            .map_err(|_| anyhow!("Invalid private key encoding"))?;
+        return Ok(PrivKey::Age(ProtectedIdentity(identity)));
+    }
+    let (x_hex, dk_hex) = parse_hybrid_lines(t)?;
+    let x = hex::decode(x_hex).map_err(|_| anyhow!("invalid X25519 secret key (not hex)"))?;
+    let x: [u8; X25519_LEN] = x
+        .try_into()
+        .map_err(|_| anyhow!("invalid X25519 secret key length"))?;
+    let dk = hex::decode(dk_hex).map_err(|_| anyhow!("invalid ML-KEM private key (not hex)"))?;
+    let mlkem_dk: Encoded<DecapsulationKey<MlKem768Params>> =
+        Encoded::<DecapsulationKey<MlKem768Params>>::try_from(dk.as_slice())
+            .map_err(|_| anyhow!("invalid ML-KEM-768 decapsulation key length"))?;
+    Ok(PrivKey::Hybrid(HybridPrivateKey {
+        x25519: zeroize::Zeroizing::new(x),
+        mlkem_dk: DecapsulationKey::<MlKem768Params>::from_bytes(&mlkem_dk),
+    }))
+}
+
+/// Public half derived from a private key (pair checks / master-key gate).
+fn private_key_public_id(privkey: &PrivKey) -> Result<String> {
+    match privkey {
+        PrivKey::Age(id) => Ok(id.0.to_public().to_string()),
+        PrivKey::Hybrid(h) => {
+            // FIPS 203 decapsulation-key encoding embeds the encapsulation key;
+            // comparing it with the pub file catches mismatched pub/priv halves
+            // (the encoding itself is redundant by spec, so this is the check
+            // the crate can offer).
+            let ek = h.mlkem_dk.encapsulation_key().as_bytes();
+            let xpub = x25519_dalek::x25519(*h.x25519, x25519_dalek::X25519_BASEPOINT_BYTES);
+            let mut buf = Vec::with_capacity(X25519_LEN + MLKEM768_EK_LEN);
+            buf.extend_from_slice(&xpub);
+            buf.extend_from_slice(ek.as_slice());
+            Ok(format!(
+                "{HYBRID_KEY_FORMAT}:{}",
+                blake3::hash(&buf).to_hex()
+            ))
+        }
+    }
+}
+
 /// Keyed by BLAKE3 of the wrapped blob; the inner `Mutex<Option<..>>` lets the
 /// first reader wait while later readers of the same key wait instead of
 /// re-running scrypt/X25519.
@@ -49,6 +178,26 @@ type SymKeyCache = lru::LruCache<
 /// Distinguishable from legacy per-key age scrypt envelopes, which start with
 /// the ASCII age header (`age-encryption.org/v1`).
 const KEK_WRAP_MAGIC: &[u8; 5] = b"CKEK1";
+
+/// Hybrid post-quantum key-wrap envelope (FIPS 203 ML-KEM-768 + X25519):
+/// `CKH1 || eph_x25519_pub(32) || mlkem_ct(1088) || nonce(12) || AES-256-GCM`.
+/// The AEAD's associated data is the whole header (`magic || eph || mlkem_ct`),
+/// so header components cannot be mixed across envelopes. The wrap key is
+/// `BLAKE3 derive_key(ss_mlkem || ss_x25519)` — a concatenation combiner that
+/// stays secure if EITHER KEM is unbroken.
+const HYBRID_WRAP_MAGIC: &[u8; 4] = b"CKH1";
+const HYBRID_KDF_CONTEXT: &str = "cairn hybrid key wrap v1";
+/// Text format tag of a hybrid keypair file (both public and private halves).
+const HYBRID_KEY_FORMAT: &str = "cairn-pq-v1";
+const MLKEM768_CT_LEN: usize = 1088;
+const MLKEM768_EK_LEN: usize = 1184;
+const X25519_LEN: usize = 32;
+// The combiner concatenates two 32-byte secrets without a separator; pin the
+// sizes so a future parameter-set change cannot make the concatenation
+// ambiguous (a new set needs a new KDF label).
+const _: () = assert!(MLKEM768_CT_LEN == 1088);
+const _: () = assert!(MLKEM768_EK_LEN == 1184);
+const _: () = assert!(X25519_LEN == 32);
 
 /// True if `algo` names ChaCha20-Poly1305. The CLI validates and stores the
 /// hyphenated form (`chacha20-poly1305`) while internal/test call sites use
@@ -91,11 +240,9 @@ pub fn validate_master_key(priv_key_path: &str, expected_recipient: &str) -> Res
         std::fs::read_to_string(priv_key_path)
             .map_err(|e| anyhow!("cannot read private key file {priv_key_path:?}: {e}"))?,
     );
-    let identity = key_str
-        .trim()
-        .parse::<age::x25519::Identity>()
+    let priv_key = parse_private_key(&key_str)
         .map_err(|_| anyhow!("invalid private key in {priv_key_path:?}"))?;
-    if identity.to_public().to_string() != expected_recipient {
+    if private_key_public_id(&priv_key)? != expected_recipient {
         anyhow::bail!(
             "the provided private key does not match this archive's recipient \
              (wrong archive's key?)"
@@ -272,6 +419,99 @@ pub fn unwrap_with_domain_key(
         .map_err(|_| anyhow!("domain key unwrap failed (corrupt blob or wrong domain key)"))
 }
 
+/// Concatenation-combiner: derive the AEAD wrap key from BOTH KEM secrets.
+fn hybrid_wrap_key(
+    ss_mlkem: &SharedKey<MlKem768>,
+    ss_x25519: &[u8; X25519_LEN],
+) -> zeroize::Zeroizing<[u8; 32]> {
+    let mut ikm = zeroize::Zeroizing::new(Vec::with_capacity(64));
+    ikm.extend_from_slice(ss_mlkem.as_slice());
+    ikm.extend_from_slice(ss_x25519);
+    zeroize::Zeroizing::new(blake3::derive_key(HYBRID_KDF_CONTEXT, ikm.as_slice()))
+}
+
+/// Wrap a chunk-key record with the hybrid PQ envelope (see CKH1 above).
+fn hybrid_wrap(pubkey: &HybridPublicKey, plaintext: &[u8]) -> Result<Vec<u8>> {
+    use rand::RngCore;
+    let mut rng = rand::rngs::OsRng;
+    let mut eph_secret = zeroize::Zeroizing::new([0u8; X25519_LEN]);
+    rng.fill_bytes(eph_secret.as_mut());
+    let eph_pub = x25519_dalek::x25519(*eph_secret, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let ss_x25519 = x25519_dalek::x25519(*eph_secret, pubkey.x25519);
+    if ss_x25519 == [0u8; X25519_LEN] {
+        anyhow::bail!("hybrid wrap failed (degenerate X25519 shared secret)");
+    }
+
+    let ek = EncapsulationKey::<MlKem768Params>::from_bytes(&pubkey.mlkem_ek);
+    let (mlkem_ct, ss_mlkem): (Ciphertext<MlKem768>, SharedKey<MlKem768>) = ek
+        .encapsulate(&mut rng)
+        .map_err(|_| anyhow!("ML-KEM encapsulation failed"))?;
+    let wrap_key = hybrid_wrap_key(&ss_mlkem, &ss_x25519);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(wrap_key.as_ref()));
+
+    let mut nonce_bytes = [0u8; 12];
+    rng.fill_bytes(&mut nonce_bytes);
+    let mut header = Vec::with_capacity(4 + X25519_LEN + MLKEM768_CT_LEN);
+    header.extend_from_slice(HYBRID_WRAP_MAGIC);
+    header.extend_from_slice(&eph_pub);
+    header.extend_from_slice(mlkem_ct.as_slice());
+    let body = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &header,
+            },
+        )
+        .map_err(|_| anyhow!("hybrid key wrap failed"))?;
+    let mut out = Vec::with_capacity(header.len() + 12 + body.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Unwrap a CKH1 envelope. Both KEMs must yield the same combiner input; a
+/// tampered header fails AEAD authentication (it is the AAD).
+fn hybrid_unwrap(privkey: &HybridPrivateKey, blob: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let header_len = 4 + X25519_LEN + MLKEM768_CT_LEN;
+    if blob.len() < header_len + 12 + 16 {
+        anyhow::bail!("hybrid envelope too short");
+    }
+    if !blob.starts_with(HYBRID_WRAP_MAGIC) {
+        anyhow::bail!("unknown wrapped-key format (not CKH1)");
+    }
+    let header = &blob[..header_len];
+    let eph_pub: [u8; X25519_LEN] = blob[4..4 + X25519_LEN]
+        .try_into()
+        .map_err(|_| anyhow!("corrupt hybrid envelope"))?;
+    let mlkem_ct: Ciphertext<MlKem768> =
+        Ciphertext::<MlKem768>::try_from(&blob[4 + X25519_LEN..header_len])
+            .map_err(|_| anyhow!("corrupt ML-KEM ciphertext length"))?;
+    let ss_mlkem = privkey
+        .mlkem_dk
+        .decapsulate(&mlkem_ct)
+        .map_err(|_| anyhow!("Envelope unwrap failed (corrupt blob or wrong private key)"))?;
+    let ss_x25519 = x25519_dalek::x25519(*privkey.x25519, eph_pub);
+    if ss_x25519 == [0u8; X25519_LEN] {
+        // Degenerate peer point: fail without distinguishing it from an AEAD
+        // failure (no oracle).
+        anyhow::bail!("Envelope unwrap failed (corrupt blob or wrong private key)");
+    }
+    let wrap_key = hybrid_wrap_key(&ss_mlkem, &ss_x25519);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(wrap_key.as_ref()));
+    let plain = cipher
+        .decrypt(
+            Nonce::from_slice(&blob[header_len..header_len + 12]),
+            Payload {
+                msg: &blob[header_len + 12..],
+                aad: header,
+            },
+        )
+        .map_err(|_| anyhow!("Envelope unwrap failed (corrupt blob or wrong private key)"))?;
+    Ok(zeroize::Zeroizing::new(plain))
+}
+
 /// A chunk sealed for canonical shared storing: the same random-DEK ciphertext
 /// as archive-scope sealing, but with a second, domain-keyable wrap so any
 /// archive in the domain can decrypt the one object.
@@ -288,7 +528,7 @@ pub struct SharedSealedChunk {
 }
 
 pub struct CryptoCtx {
-    pub_key: Option<Recipient>,
+    pub_key: Option<PubKey>,
     /// the passphrase is the *root* secret for a symmetric
     /// archive (the KEK is derived from it). It must be droppable on
     /// `zeroize_keys` like the other secret-bearing fields; the previous
@@ -297,7 +537,7 @@ pub struct CryptoCtx {
     /// it out for `None` atomically when the operator calls
     /// `zeroize_keys()`.
     passphrase: parking_lot::Mutex<Option<secrecy::SecretString>>,
-    priv_key: parking_lot::Mutex<Option<ProtectedIdentity>>,
+    priv_key: parking_lot::Mutex<Option<PrivKey>>,
     /// Symmetric mode only: the archive key-encryption-key. Chunk keys are
     /// wrapped with this (fast AES-256-GCM); only the KEK itself is wrapped
     /// with the scrypt passphrase envelope — one scrypt per mount instead of
@@ -451,10 +691,7 @@ impl CryptoCtx {
         comp_min_size: usize,
     ) -> Result<Self> {
         let pub_key_str = fs::read_to_string(pub_key_path)?;
-        let pub_key = pub_key_str
-            .trim()
-            .parse::<Recipient>()
-            .map_err(|e| anyhow!("Public key err: {e}"))?;
+        let pub_key = parse_public_key(&pub_key_str)?;
 
         let mut parsed_priv = None;
         if let Some(path) = priv_key_path {
@@ -462,14 +699,15 @@ impl CryptoCtx {
                 std::fs::read_to_string(path)
                     .map_err(|e| anyhow!("Cannot read private key file: {e}"))?,
             );
-            let identity = key_str
-                .trim()
-                .parse::<age::x25519::Identity>()
-                .map_err(|_| anyhow!("Invalid private key encoding"))?;
-            if identity.to_public().to_string() != pub_key.to_string() {
+            let priv_key = parse_private_key(&key_str)?;
+            let pub_id = match &pub_key {
+                PubKey::Age(r) => r.to_string(),
+                PubKey::Hybrid(h) => hybrid_public_id(h),
+            };
+            if private_key_public_id(&priv_key)? != pub_id {
                 anyhow::bail!("Private key does not match the provided public key");
             }
-            parsed_priv = Some(ProtectedIdentity(identity));
+            parsed_priv = Some(priv_key);
         }
 
         let final_dedup_secret = dedup_secret.unwrap_or_else(|| {
@@ -606,7 +844,10 @@ impl CryptoCtx {
     /// The recipient (public key) this context encrypts to — `Some` in
     /// asymmetric mode. Used to pin the archive's recipient in its config.
     pub fn recipient_string(&self) -> Option<String> {
-        self.pub_key.as_ref().map(|r| r.to_string())
+        self.pub_key.as_ref().map(|k| match k {
+            PubKey::Age(r) => r.to_string(),
+            PubKey::Hybrid(h) => hybrid_public_id(h),
+        })
     }
 
     /// The recipient derived from the LOADED private key — `Some` only when a
@@ -614,10 +855,8 @@ impl CryptoCtx {
     /// proof of possession: matching this against the archive's pinned
     /// recipient is what gates destructive operations to the master-key holder.
     pub fn derived_recipient(&self) -> Option<String> {
-        self.priv_key
-            .lock()
-            .as_ref()
-            .map(|id| id.0.to_public().to_string())
+        let lock = self.priv_key.lock();
+        lock.as_ref().and_then(|k| private_key_public_id(k).ok())
     }
 
     pub fn zeroize_keys(&self) {
@@ -644,10 +883,7 @@ impl CryptoCtx {
     /// Shared-dedup stores keep the DOMAIN-wrapped record in the index; re-wrapping
     /// at write time means an archive can still decrypt its own chunks after the
     /// domain secret is lost or rotated (fleet review 2026-11-29, P0 #3).
-    pub fn rewrap_sealed_record_with_archive_key(
-        &self,
-        sealed_record: &[u8],
-    ) -> Result<Vec<u8>> {
+    pub fn rewrap_sealed_record_with_archive_key(&self, sealed_record: &[u8]) -> Result<Vec<u8>> {
         self.encrypt_blob(sealed_record)
     }
 
@@ -676,18 +912,24 @@ impl CryptoCtx {
             .pub_key
             .as_ref()
             .ok_or_else(|| anyhow!("Asymmetric mode requires a public key — use symmetric (passphrase) or provide a pub key"))?;
-        let encryptor =
-            age::Encryptor::with_recipients(std::iter::once(pub_key as &dyn age::Recipient))
+        match pub_key {
+            PubKey::Age(recipient) => {
+                let encryptor = age::Encryptor::with_recipients(std::iter::once(
+                    recipient as &dyn age::Recipient,
+                ))
                 .map_err(|_| anyhow!("Failed to create encryptor"))?;
-        let mut encrypted = vec![];
-        let mut writer = encryptor
-            .wrap_output(&mut encrypted)
-            .map_err(|e| anyhow!("Failed to wrap output: {e}"))?;
-        std::io::Write::write_all(&mut writer, plaintext)?;
-        writer
-            .finish()
-            .map_err(|e| anyhow!("Failed to finish encryption: {e}"))?;
-        Ok(encrypted)
+                let mut encrypted = vec![];
+                let mut writer = encryptor
+                    .wrap_output(&mut encrypted)
+                    .map_err(|e| anyhow!("Failed to wrap output: {e}"))?;
+                std::io::Write::write_all(&mut writer, plaintext)?;
+                writer
+                    .finish()
+                    .map_err(|e| anyhow!("Failed to finish encryption: {e}"))?;
+                Ok(encrypted)
+            }
+            PubKey::Hybrid(hybrid) => hybrid_wrap(hybrid, plaintext),
+        }
     }
 
     /// returns `Zeroizing<Vec<u8>>` so dropped plaintext
@@ -722,6 +964,12 @@ impl CryptoCtx {
         let priv_key = lock.as_ref().ok_or_else(|| {
             anyhow!("Private key required to decrypt (read) — this archive uses asymmetric envelope encryption")
         })?;
+        if let PrivKey::Hybrid(hybrid) = priv_key {
+            return hybrid_unwrap(hybrid, wrapped_blob);
+        }
+        let PrivKey::Age(identity) = priv_key else {
+            unreachable!("hybrid branch returned above")
+        };
         let decryptor = age::Decryptor::new(wrapped_blob)?;
 
         let mut dec = zeroize::Zeroizing::new(Vec::new());
@@ -729,7 +977,7 @@ impl CryptoCtx {
         // dropped so a decrypt oracle can't distinguish failure modes (same policy
         // as the KEK path above). Do NOT chain `{e}` here.
         let mut reader = decryptor
-            .decrypt(std::iter::once(&priv_key.0 as &dyn age::Identity))
+            .decrypt(std::iter::once(&identity.0 as &dyn age::Identity))
             .map_err(|_| anyhow!("Envelope unwrap failed (corrupt blob or wrong private key)"))?;
 
         use std::io::Read;
@@ -1356,13 +1604,13 @@ mod tests {
         let identity = Identity::generate();
         let pub_key = identity.to_public();
 
-        let priv_key = Some(ProtectedIdentity(identity));
+        let priv_key = Some(PrivKey::Age(ProtectedIdentity(identity)));
         let dedup_secret = Some(SecretString::from(
             "test_dedup_secret_that_is_at_least_32_bytes_for_validation".to_string(),
         ));
 
         CryptoCtx {
-            pub_key: Some(pub_key),
+            pub_key: Some(PubKey::Age(pub_key)),
             passphrase: parking_lot::Mutex::new(None),
             priv_key: parking_lot::Mutex::new(priv_key),
             kek: parking_lot::Mutex::new(None),
@@ -2095,5 +2343,165 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ok2.as_slice(), payload);
+    }
+    /// Hybrid post-quantum envelope: a CKH1-wrapped chunk key must round-trip
+    /// with the matching private key, fail closed with any other key, and
+    /// reject mismatched public/private halves at construction.
+    #[test]
+    fn hybrid_envelope_roundtrip_and_wrong_key() {
+        use ml_kem::KemCore;
+        use rand::RngCore;
+        use secrecy::SecretString;
+
+        fn keypair(dir: &std::path::Path, tag: &str) -> (String, String) {
+            let mut rng = rand::rngs::OsRng;
+            let (dk, ek) = MlKem768::generate(&mut rng);
+            let mut xs = [0u8; X25519_LEN];
+            rng.fill_bytes(&mut xs);
+            let xp = x25519_dalek::x25519(xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+            let pub_path = dir.join(format!("pub-{tag}.pem"));
+            let priv_path = dir.join(format!("priv-{tag}.pem"));
+            std::fs::write(
+                &pub_path,
+                format!(
+                    "{HYBRID_KEY_FORMAT}\n{}\n{}\n",
+                    hex::encode(xp),
+                    hex::encode(ek.as_bytes().as_slice())
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                &priv_path,
+                format!(
+                    "{HYBRID_KEY_FORMAT}\n{}\n{}\n",
+                    hex::encode(xs),
+                    hex::encode(dk.as_bytes().as_slice())
+                ),
+            )
+            .unwrap();
+            (
+                pub_path.to_string_lossy().into_owned(),
+                priv_path.to_string_lossy().into_owned(),
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pub_path, priv_path) = keypair(dir.path(), "a");
+        let ctx = CryptoCtx::new(
+            &pub_path,
+            Some(&priv_path),
+            3,
+            0,
+            "zstd".to_string(),
+            "aes-gcm".to_string(),
+            Some(SecretString::from(
+                "hybrid_test_dedup_secret_at_least_32_bytes_long".to_string(),
+            )),
+            false,
+            10,
+        )
+        .unwrap();
+        let sealed = ctx.seal_chunk(b"post-quantum hybrid chunk", None).unwrap();
+        assert!(sealed.wrapped_key.starts_with(HYBRID_WRAP_MAGIC));
+        let record = ctx.decrypt_blob(&sealed.wrapped_key).unwrap();
+        assert_eq!(record.len(), SEALED_KEY_LEN);
+        assert_eq!(
+            parse_sealed_record(&record).unwrap().plaintext_len,
+            b"post-quantum hybrid chunk".len() as u64
+        );
+
+        let (pub2, priv2) = keypair(dir.path(), "b");
+        let wrong = CryptoCtx::new(
+            &pub2,
+            Some(&priv2),
+            3,
+            0,
+            "zstd".to_string(),
+            "aes-gcm".to_string(),
+            None,
+            false,
+            10,
+        )
+        .unwrap();
+        assert!(wrong.decrypt_blob(&sealed.wrapped_key).is_err());
+
+        let bad = CryptoCtx::new(
+            &pub2,
+            Some(&priv_path),
+            3,
+            0,
+            "zstd".to_string(),
+            "aes-gcm".to_string(),
+            None,
+            false,
+            10,
+        );
+        assert!(bad.is_err());
+    }
+    fn setup_ctx_hybrid() -> CryptoCtx {
+        use ml_kem::KemCore;
+        use rand::RngCore;
+        let mut rng = rand::rngs::OsRng;
+        let (dk, ek) = MlKem768::generate(&mut rng);
+        let mut xs = [0u8; X25519_LEN];
+        rng.fill_bytes(&mut xs);
+        let xp = x25519_dalek::x25519(xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+        let dedup_secret = Some(SecretString::from(
+            "test_dedup_secret_that_is_at_least_32_bytes_for_validation".to_string(),
+        ));
+        CryptoCtx {
+            pub_key: Some(PubKey::Hybrid(HybridPublicKey {
+                x25519: xp,
+                mlkem_ek: ek.as_bytes(),
+            })),
+            passphrase: parking_lot::Mutex::new(None),
+            priv_key: parking_lot::Mutex::new(Some(PrivKey::Hybrid(HybridPrivateKey {
+                x25519: zeroize::Zeroizing::new(xs),
+                mlkem_dk: dk,
+            }))),
+            kek: parking_lot::Mutex::new(None),
+            pending_wrapped_kek: parking_lot::Mutex::new(None),
+            comp_level: 3,
+            comp_min_ratio: 0,
+            comp_algo: "zstd".to_string(),
+            crypto_algo: "aes-gcm".to_string(),
+            dedup_secret: parking_lot::Mutex::new(dedup_secret),
+            disable_dedup: false,
+            comp_min_size: 10,
+            sym_key_cache: CryptoCtx::new_sym_key_cache(DEFAULT_SYM_KEY_CACHE_CAP),
+            hide_names: false,
+            name_hash_secret: parking_lot::Mutex::new(None),
+            max_plaintext_len: DEFAULT_MAX_PLAINTEXT_LEN,
+        }
+    }
+
+    /// Envelope formats must never fall back to one another, and any header or
+    /// body tamper (including the AAD-bound eph/ML-KEM ciphertext) must fail.
+    #[test]
+    fn hybrid_cross_format_and_tamper_rejected() {
+        let hybrid = setup_ctx_hybrid();
+        let age = setup_ctx("aes-gcm", false);
+
+        let hsealed = hybrid.seal_chunk(b"cross format", None).unwrap();
+        assert!(hsealed.wrapped_key.starts_with(HYBRID_WRAP_MAGIC));
+        assert!(age.decrypt_blob(&hsealed.wrapped_key).is_err());
+
+        let asealed = age.seal_chunk(b"cross format", None).unwrap();
+        assert!(asealed.wrapped_key.starts_with(b"age-encryption.org/v1"));
+        assert!(hybrid.decrypt_blob(&asealed.wrapped_key).is_err());
+
+        let header_len = 4 + X25519_LEN + MLKEM768_CT_LEN;
+        for off in [10usize, 100, header_len + 2] {
+            let mut bad = hsealed.wrapped_key.clone();
+            bad[off] ^= 0x01;
+            assert!(
+                hybrid.decrypt_blob(&bad).is_err(),
+                "tamper at {off} must fail"
+            );
+        }
+        let short = &hsealed.wrapped_key[..hsealed.wrapped_key.len() - 1];
+        assert!(hybrid.decrypt_blob(short).is_err());
+        let truncated = &hsealed.wrapped_key[..100];
+        assert!(hybrid.decrypt_blob(truncated).is_err());
     }
 }

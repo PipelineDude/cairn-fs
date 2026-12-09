@@ -1,5 +1,5 @@
-use age::secrecy::ExposeSecret;
 use blahaj::{Share, Sharks};
+use ml_kem::{EncodedSizeUser, KemCore};
 use std::io::{Read, Write};
 
 // Shamir split/combine uses `blahaj` — the maintained fork of `sharks` that fixed
@@ -224,14 +224,29 @@ fn cmd_combine(args: &[String]) -> Res {
 }
 
 fn cmd_gen() -> Res {
-    let secret = age::x25519::Identity::generate();
-    let pubkey = secret.to_public();
+    // Hybrid post-quantum keypair: ML-KEM-768 (FIPS 203) + X25519. Both halves
+    // are needed to open a new archive; there is deliberately no X25519-only
+    // generation path (legacy age keys are still accepted for old archives).
+    use rand::RngCore;
+    let mut rng = rand::rngs::OsRng;
+    let (dk, ek) = ml_kem::MlKem768::generate(&mut rng);
+    let mut xs = [0u8; 32];
+    rng.fill_bytes(&mut xs);
+    let xp = x25519_dalek::x25519(xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+
+    let priv_str = zeroize::Zeroizing::new(format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(xs),
+        hex::encode(dk.as_bytes().as_slice())
+    ));
+    let pub_str = zeroize::Zeroizing::new(format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(xp),
+        hex::encode(ek.as_bytes().as_slice())
+    ));
 
     let mut priv_file = open_secret_file("priv.pem")
         .map_err(|e| format!("cannot create priv.pem (mode 0o600 required): {e}"))?;
-    // hold the exposed private-key string in `Zeroizing` so the plaintext
-    // copy is wiped after the write instead of lingering on the heap.
-    let priv_str = zeroize::Zeroizing::new(secret.to_string().expose_secret().to_string());
     write!(priv_file, "{}", priv_str.as_str())
         .map_err(|e| format!("cannot write priv.pem: {e}"))?;
     // fsync so a power loss right after `gen_keys` cannot leave a
@@ -243,11 +258,11 @@ fn cmd_gen() -> Res {
     // pub.pem is public — created 0o644 (readable), not 0o600.
     let mut pub_file =
         open_public_file("pub.pem").map_err(|e| format!("cannot create pub.pem: {e}"))?;
-    write!(pub_file, "{pubkey}").map_err(|e| format!("cannot write pub.pem: {e}"))?;
+    write!(pub_file, "{}", pub_str.as_str()).map_err(|e| format!("cannot write pub.pem: {e}"))?;
     // fsync pub.pem too — a truncated public key silently breaks encryption setup.
     pub_file
         .sync_all()
         .map_err(|e| format!("cannot fsync pub.pem: {e}"))?;
-    println!("Generated priv.pem and pub.pem");
+    println!("Generated priv.pem and pub.pem (hybrid ML-KEM-768 + X25519)");
     Ok(())
 }

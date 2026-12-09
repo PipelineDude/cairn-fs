@@ -11,7 +11,7 @@ Cairn is a cross-platform backup engine and FUSE filesystem for **reliable, encr
 
 2. **Live Filesystem Mount.** Mount an encrypted, deduplicated backup as a normal read/write filesystem and browse/edit it in place, not just extract it. **Linux (fuse3) is the tested, supported target.** (A cross-platform `fuser` adapter existed earlier but has been removed; Windows/macOS support is a roadmap item, not a current feature.)
 
-Under the hood: FastCDC content-defined chunking + dedup, zstd/lz4 compression, AES-256-GCM / ChaCha20-Poly1305 chunk encryption with per-chunk keys wrapped by an age X25519 recipient, a SQLCipher metadata index, and snapshots.
+Under the hood: FastCDC content-defined chunking + dedup, zstd/lz4 compression, AES-256-GCM / ChaCha20-Poly1305 chunk encryption with per-chunk keys wrapped by a **hybrid ML-KEM-768 + X25519 post-quantum recipient** (legacy age X25519 keys are still accepted for old archives), a SQLCipher metadata index, and snapshots.
 
 > **Storage: local disk or cloud, with multi-cloud RAID.** The default backend is your local disk. Cairn also supports S3, GCS, Azure Blob, and network drives, including RAID-0/1/5/6/10 across multiple cloud providers. Build with `--no-default-features` for an offline, local-only binary with no network stack.
 

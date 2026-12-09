@@ -1,5 +1,5 @@
-// P0 regression: resolve_path должен сохранять хвост пути после симлинка
-// (абсолютного и относительного) и корректно проходить цепочки.
+// P0 regression: resolve_path must preserve the path tail after a symlink
+// (absolute and relative) and walk symlink chains correctly.
 use cairn_core::types::*;
 use cairn_core::vfs::Vfs;
 use cairn_core::CairnEngine;
@@ -95,34 +95,21 @@ async fn resolve_path_keeps_tail_after_symlink() {
     e.write(req.clone(), inner, 0, 0, INNER, 0, 0).await.unwrap();
     e.fsync(req.clone(), inner, 0, false).await.unwrap();
 
-    // абсолютный симлинк /abs -> /sub
+    // absolute symlink /abs -> /sub
     e.symlink(req.clone(), 1, OsStr::new("abs"), OsStr::new("/sub"))
         .await
         .unwrap();
-    // относительный симлинк /rel -> sub
+    // relative symlink /rel -> sub
     e.symlink(req.clone(), 1, OsStr::new("rel"), OsStr::new("sub"))
         .await
         .unwrap();
 
-    // --- временный зонд для отладки relative-ветки ---
-    let root_dl = vfs.engine().db.list_dentries(1).unwrap();
-    eprintln!("PROBE root dentries: {root_dl:?}");
-    let rel_ino = vfs.resolve_path("/rel").await.unwrap();
-    eprintln!("PROBE resolve(/rel) = {rel_ino:?}");
-    if let Some(ri) = rel_ino {
-        let mode = vfs.engine().db.get_inode(ri).unwrap();
-        eprintln!("PROBE /rel inode = {mode:?}");
-        let t = vfs.readlink(ri).await;
-        eprintln!("PROBE /rel target = {:?}", t.as_ref().map(|v| String::from_utf8_lossy(v).into_owned()));
-        let dl = vfs.engine().db.list_dentries(3).unwrap();
-        eprintln!("PROBE dentries(sub=3): {dl:?}");
-    }
     let a = vfs.resolve_path("/abs/inner.txt").await.unwrap();
     let r = vfs.resolve_path("/rel/inner.txt").await.unwrap();
-    assert_eq!(a, Some(inner), "абсолютный: хвост после симлинка терялся");
-    assert_eq!(r, Some(inner), "относительный: хвост после симлинка зацикливался");
+    assert_eq!(a, Some(inner), "absolute: the path tail after the symlink was dropped");
+    assert_eq!(r, Some(inner), "relative: the path tail after the symlink looped");
 
-    // цепочка /chain -> link2 -> /sub
+    // chain /chain -> link2 -> /sub
     e.symlink(req.clone(), 1, OsStr::new("link2"), OsStr::new("/abs"))
         .await
         .unwrap();
@@ -130,9 +117,9 @@ async fn resolve_path_keeps_tail_after_symlink() {
         .await
         .unwrap();
     let c = vfs.resolve_path("/chain/inner.txt").await.unwrap();
-    assert_eq!(c, Some(inner), "цепочка симлинков с хвостом");
+    assert_eq!(c, Some(inner), "symlink chain with a tail");
 
-    // симлинк прямо на файл
+    // symlink straight to a file
     e.symlink(req.clone(), 1, OsStr::new("fl"), OsStr::new("/sub/inner.txt"))
         .await
         .unwrap();

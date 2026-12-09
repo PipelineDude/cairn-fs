@@ -73,7 +73,7 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
 }
 
 /// All-zero payload: a deleted chunk row over zeros is INVISIBLE to the H09
-/// content digest (gaps re-hash as zeros) — exactly the ISTA#41 blind spot.
+/// content digest (gaps re-hash as zeros) — exactly the audit #41 blind spot.
 async fn write_zeros(engine: &CairnEngine, name: &str, len: usize) -> u64 {
     let req = Request::default();
     let (entry, fh, _) = engine
@@ -103,7 +103,7 @@ async fn write_publishes_struct_binding_and_ok_status() {
 
 #[tokio::test]
 async fn zero_region_row_loss_without_content_digest_is_caught() {
-    // ISTA#41 (was: verify_all declares a gapped file intact when the content
+    // audit #41 (was: verify_all declares a gapped file intact when the content
     // digest is absent). POST-FIX: the struct binding catches it.
     let (engine, _t) = setup_engine().await;
     let ino = write_zeros(&engine, "big.bin", 6_000_000).await;

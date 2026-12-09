@@ -3484,9 +3484,13 @@ async fn main() -> Result<()> {
                     .prefix("diff_to.tmp")
                     .make_in(&archive_dir, |_p| Ok(()))?; /* P2 #25: RAII — auto-deletes on drop */
                 let _ = std::fs::OpenOptions::new()
-                    .write(true).truncate(true).open(tmp_from.path().to_str().expect("utf8 path"));
+                    .write(true)
+                    .truncate(true)
+                    .open(tmp_from.path().to_str().expect("utf8 path"));
                 let _ = std::fs::OpenOptions::new()
-                    .write(true).truncate(true).open(tmp_to.path().to_str().expect("utf8 path"));
+                    .write(true)
+                    .truncate(true)
+                    .open(tmp_to.path().to_str().expect("utf8 path"));
                 db.restore_snapshot_to(*from, tmp_from.path().to_str().expect("utf8 path"))?;
                 db.restore_snapshot_to(*to, tmp_to.path().to_str().expect("utf8 path"))?;
 
@@ -4311,7 +4315,7 @@ async fn main() -> Result<()> {
                 let signal_fut = async {
                     #[cfg(unix)]
                     {
-                        use tokio::signal::unix::{signal, SignalKind};
+                        use tokio::signal::unix::{SignalKind, signal};
                         match signal(SignalKind::terminate()) {
                             Ok(mut term) => {
                                 tokio::select! {
@@ -4324,7 +4328,9 @@ async fn main() -> Result<()> {
                                 }
                             }
                             Err(e) => {
-                                tracing::error!("Failed to install SIGTERM handler ({e}); waiting on Ctrl+C only");
+                                tracing::error!(
+                                    "Failed to install SIGTERM handler ({e}); waiting on Ctrl+C only"
+                                );
                                 let _ = tokio::signal::ctrl_c().await;
                                 tracing::info!("Received signal, unmounting...");
                             }
@@ -4415,7 +4421,7 @@ async fn main() -> Result<()> {
                 }
             }
 
-            let req = cairn_core::types::Request::default();
+            let mut req = cairn_core::types::Request::default();
             let mut current_ino = 1u64;
 
             if dest != "/" {
@@ -4648,8 +4654,15 @@ async fn main() -> Result<()> {
                     }
                 };
 
-                use std::os::unix::fs::PermissionsExt;
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
                 let mode = metadata.permissions().mode();
+                // Preserve the source file's uid/gid: the archive stores ownership
+                // so `extract --preserve` restores it and the mount presents the
+                // real owner. Request::default() is 0:0 — backup-stored files
+                // presented as root:root, and 0600 files were unreadable through
+                // the mount for the archive owner.
+                req.uid = metadata.uid();
+                req.gid = metadata.gid();
 
                 if metadata.is_dir() {
                     let inode = match engine.lookup(req.clone(), parent_ino, file_name).await {
@@ -4728,7 +4741,8 @@ async fn main() -> Result<()> {
                     // the OLD version fully intact; the staged copy is garbage
                     // that `verify` ignores (marked incomplete) and the next
                     // backup sweep removes.
-                    let existing_ino = match engine.lookup(req.clone(), parent_ino, file_name).await {
+                    let existing_ino = match engine.lookup(req.clone(), parent_ino, file_name).await
+                    {
                         Ok(ent) => Some(ent.attr.ino),
                         Err(_) => None,
                     };
@@ -4764,7 +4778,6 @@ async fn main() -> Result<()> {
                     // Replaces the (possibly old) dentry only after the new bytes
                     // are fully written and finalized (see finalize_commit below).
 
-
                     // Remember this archive inode as the target for any later
                     // hardlink to the same source (dev, inode).
                     if metadata.nlink() > 1 {
@@ -4778,49 +4791,49 @@ async fn main() -> Result<()> {
                         // P0#2: the unchanged-file check must consult the
                         // PREVIOUS archive inode (staged inode is always empty).
                         if let Some(prev_ino) = existing_ino {
-                        if let Ok(Some(inode_info)) = {
-                            let db = engine.db.clone();
-                            let ino = prev_ino;
-                            tokio::task::spawn_blocking(move || db.get_inode(ino))
-                                .await
-                                .unwrap_or(Ok(None))
-                        } {
-                            // InodeInfo: (mode, uid, gid, size, nlink, mtime_sec, mtime_nsec, rdev)
-                            let archived_size = inode_info.3;
-                            let archived_mtime_sec = inode_info.5;
-                            let archived_mtime_nsec = inode_info.6;
-                            let source_size = metadata.len();
-                            let source_mtime = metadata
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| (d.as_secs(), d.subsec_nanos()))
-                                .unwrap_or((0, 0));
-                            if archived_size == source_size
-                                && archived_mtime_sec
-                                    == i64::try_from(source_mtime.0).unwrap_or(i64::MAX)
-                                && archived_mtime_nsec == source_mtime.1
-                            {
-                                // Fast-path passed. Now verify content hasn't
-                                // changed (same-size edit). Compute a blake3
-                                // fingerprint over the archived chunks and compare
-                                // with the source file's content hash.
-                                // NOTE: the previous implementation compared a
-                                // metadata fingerprint (object_id/offset/plain_len)
-                                // against blake3(source bytes), which can never
-                                // match, so --incremental never skipped. Treat
-                                // size+mtime match as unchanged (rsync-style).
-                                let skip = true;
-                                if skip {
-                                    engine
-                                        .backup_stats
-                                        .files_skipped
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    progress.inc(1);
-                                    continue;
+                            if let Ok(Some(inode_info)) = {
+                                let db = engine.db.clone();
+                                let ino = prev_ino;
+                                tokio::task::spawn_blocking(move || db.get_inode(ino))
+                                    .await
+                                    .unwrap_or(Ok(None))
+                            } {
+                                // InodeInfo: (mode, uid, gid, size, nlink, mtime_sec, mtime_nsec, rdev)
+                                let archived_size = inode_info.3;
+                                let archived_mtime_sec = inode_info.5;
+                                let archived_mtime_nsec = inode_info.6;
+                                let source_size = metadata.len();
+                                let source_mtime = metadata
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| (d.as_secs(), d.subsec_nanos()))
+                                    .unwrap_or((0, 0));
+                                if archived_size == source_size
+                                    && archived_mtime_sec
+                                        == i64::try_from(source_mtime.0).unwrap_or(i64::MAX)
+                                    && archived_mtime_nsec == source_mtime.1
+                                {
+                                    // Fast-path passed. Now verify content hasn't
+                                    // changed (same-size edit). Compute a blake3
+                                    // fingerprint over the archived chunks and compare
+                                    // with the source file's content hash.
+                                    // NOTE: the previous implementation compared a
+                                    // metadata fingerprint (object_id/offset/plain_len)
+                                    // against blake3(source bytes), which can never
+                                    // match, so --incremental never skipped. Treat
+                                    // size+mtime match as unchanged (rsync-style).
+                                    let skip = true;
+                                    if skip {
+                                        engine
+                                            .backup_stats
+                                            .files_skipped
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        progress.inc(1);
+                                        continue;
+                                    }
                                 }
                             }
-                        }
                         }
                     }
 
@@ -4866,7 +4879,11 @@ async fn main() -> Result<()> {
                                             path
                                         );
                                         let _ = engine
-                                            .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                            .unlink(
+                                                req.clone(),
+                                                parent_ino,
+                                                std::ffi::OsStr::new(&staged_name),
+                                            )
                                             .await;
                                         if metadata.nlink() > 1 {
                                             hardlink_map.remove(&hl_key);
@@ -4897,7 +4914,11 @@ async fn main() -> Result<()> {
                                         e
                                     );
                                     let _ = engine
-                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .unlink(
+                                            req.clone(),
+                                            parent_ino,
+                                            std::ffi::OsStr::new(&staged_name),
+                                        )
                                         .await;
                                     // P1: the staged inode died — drop it from the
                                     // hardlink map or later hardlinks link into a
@@ -4910,7 +4931,13 @@ async fn main() -> Result<()> {
                                     continue;
                                 }
                                 if let Err(e) = engine
-                                    .rename(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name), parent_ino, file_name)
+                                    .rename(
+                                        req.clone(),
+                                        parent_ino,
+                                        std::ffi::OsStr::new(&staged_name),
+                                        parent_ino,
+                                        file_name,
+                                    )
                                     .await
                                 {
                                     tracing::error!(
@@ -4918,7 +4945,11 @@ async fn main() -> Result<()> {
                                         path
                                     );
                                     let _ = engine
-                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .unlink(
+                                            req.clone(),
+                                            parent_ino,
+                                            std::ffi::OsStr::new(&staged_name),
+                                        )
                                         .await;
                                     // P1: the staged inode died — drop it from the
                                     // hardlink map or later hardlinks link into a
@@ -4939,7 +4970,11 @@ async fn main() -> Result<()> {
                                     e
                                 );
                                 let _ = engine
-                                    .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                    .unlink(
+                                        req.clone(),
+                                        parent_ino,
+                                        std::ffi::OsStr::new(&staged_name),
+                                    )
                                     .await;
                                 if metadata.nlink() > 1 {
                                     hardlink_map.remove(&hl_key);
@@ -4961,7 +4996,11 @@ async fn main() -> Result<()> {
                                     e
                                 );
                                 let _ = engine
-                                    .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                    .unlink(
+                                        req.clone(),
+                                        parent_ino,
+                                        std::ffi::OsStr::new(&staged_name),
+                                    )
                                     .await;
                                 backup_failures += 1;
                                 progress.inc(1);
@@ -4982,7 +5021,11 @@ async fn main() -> Result<()> {
                                         path
                                     );
                                     let _ = engine
-                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .unlink(
+                                            req.clone(),
+                                            parent_ino,
+                                            std::ffi::OsStr::new(&staged_name),
+                                        )
                                         .await;
                                     if metadata.nlink() > 1 {
                                         hardlink_map.remove(&hl_key);
@@ -5001,7 +5044,11 @@ async fn main() -> Result<()> {
                                         path
                                     );
                                     let _ = engine
-                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .unlink(
+                                            req.clone(),
+                                            parent_ino,
+                                            std::ffi::OsStr::new(&staged_name),
+                                        )
                                         .await;
                                     if metadata.nlink() > 1 {
                                         hardlink_map.remove(&hl_key);
@@ -5035,9 +5082,10 @@ async fn main() -> Result<()> {
                                     // Double-gated: requires BOTH
                                     // CAIRN_TEST_WRITE_FAIL_AFTER (bytes) and
                                     // CAIRN_I_ACCEPT_CORRUPTION=1.
-                                    if let Some(limit) = std::env::var("CAIRN_TEST_WRITE_FAIL_AFTER")
-                                        .ok()
-                                        .and_then(|v| v.parse::<u64>().ok())
+                                    if let Some(limit) =
+                                        std::env::var("CAIRN_TEST_WRITE_FAIL_AFTER")
+                                            .ok()
+                                            .and_then(|v| v.parse::<u64>().ok())
                                     {
                                         if std::env::var("CAIRN_I_ACCEPT_CORRUPTION")
                                             .map(|v| v == "1")
@@ -5083,7 +5131,11 @@ async fn main() -> Result<()> {
                                         path
                                     );
                                     let _ = engine
-                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .unlink(
+                                            req.clone(),
+                                            parent_ino,
+                                            std::ffi::OsStr::new(&staged_name),
+                                        )
                                         .await;
                                     // Drop the (possibly-broken) archive inode from the
                                     // hardlink map so later hardlinks don't link to it.
@@ -5101,7 +5153,13 @@ async fn main() -> Result<()> {
                                 // hardlink-safe), and rename refreshes name_enc for
                                 // --hide-names archives.
                                 if let Err(e) = engine
-                                    .rename(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name), parent_ino, file_name)
+                                    .rename(
+                                        req.clone(),
+                                        parent_ino,
+                                        std::ffi::OsStr::new(&staged_name),
+                                        parent_ino,
+                                        file_name,
+                                    )
                                     .await
                                 {
                                     tracing::error!(
@@ -5109,7 +5167,11 @@ async fn main() -> Result<()> {
                                         path
                                     );
                                     let _ = engine
-                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .unlink(
+                                            req.clone(),
+                                            parent_ino,
+                                            std::ffi::OsStr::new(&staged_name),
+                                        )
                                         .await;
                                     if metadata.nlink() > 1 {
                                         hardlink_map.remove(&hl_key);
@@ -5131,7 +5193,11 @@ async fn main() -> Result<()> {
                                         e
                                     );
                                     let _ = engine
-                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .unlink(
+                                            req.clone(),
+                                            parent_ino,
+                                            std::ffi::OsStr::new(&staged_name),
+                                        )
                                         .await;
                                     if metadata.nlink() > 1 {
                                         hardlink_map.remove(&hl_key);
@@ -5139,6 +5205,17 @@ async fn main() -> Result<()> {
                                     backup_failures += 1;
                                     progress.inc(1);
                                     continue;
+                                }
+                                // The write path demoted the content digest (rebind_layout
+                                // on the size finalize); a host holding the private key can
+                                // rebind the read-based digest NOW. A public-key-only host
+                                // cannot — the file stays pending (designed), never a
+                                // backup failure.
+                                if let Err(e) = engine.store_file_digest(inode).await {
+                                    tracing::debug!(
+                                        "backup: digest bind unavailable for {path:?}: {e} — \
+                                         content digest stays pending"
+                                    );
                                 }
                                 // file is fully written + finalized — clear the marker.
                                 if let Err(e) = engine.db.clear_file_incomplete(inode) {
@@ -5178,33 +5255,83 @@ async fn main() -> Result<()> {
                     // target so extract restores it as a symlink.
                     match std::fs::read_link(path) {
                         Ok(target) => {
+                            // Same staged-then-atomic-rename flow as the regular
+                            // file path: a re-backup of the same link name must
+                            // UPDATE the dentry in place, not collide with the
+                            // existing (parent, name) row (UNIQUE constraint).
+                            // The staged name is a hidden sibling; the rename
+                            // swaps the dentry and frees the old inode only
+                            // when its last name goes.
+                            let staged_name = format!(
+                                ".cairn-staged-{}-{}ns",
+                                std::process::id(),
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or_default()
+                            );
                             match engine
-                                .symlink(req.clone(), parent_ino, file_name, target.as_os_str())
+                                .symlink(
+                                    req.clone(),
+                                    parent_ino,
+                                    std::ffi::OsStr::new(&staged_name),
+                                    target.as_os_str(),
+                                )
                                 .await
                             {
                                 Ok(ent) => {
-                                    // Record the symlink's OWN mtime (lstat, since
-                                    // follow_links=false), matching the regular-file
-                                    // path so `extract --preserve` restores it.
-                                    if let Ok(mt) =
-                                        std::fs::symlink_metadata(path).and_then(|m| m.modified())
+                                    match engine
+                                        .rename(
+                                            req.clone(),
+                                            parent_ino,
+                                            std::ffi::OsStr::new(&staged_name),
+                                            parent_ino,
+                                            file_name,
+                                        )
+                                        .await
                                     {
-                                        if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
-                                            // log an mtime-record failure (see the
-                                            // regular-file path above).
-                                            if let Err(e) = engine.db.set_inode_mtime(
-                                                ent.attr.ino,
-                                                i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-                                                d.subsec_nanos(),
-                                            ) {
-                                                tracing::warn!(
-                                                    "backup: failed to record symlink mtime for inode {}: {e}",
-                                                    ent.attr.ino
-                                                );
+                                        Ok(()) => {
+                                            // Record the symlink's OWN mtime (lstat, since
+                                            // follow_links=false), matching the regular-file
+                                            // path so `extract --preserve` restores it. The
+                                            // staged inode (ent) IS the final inode: the
+                                            // rename swaps the dentry in place.
+                                            if let Ok(mt) = std::fs::symlink_metadata(path)
+                                                .and_then(|m| m.modified())
+                                            {
+                                                if let Ok(d) =
+                                                    mt.duration_since(std::time::UNIX_EPOCH)
+                                                {
+                                                    if let Err(e) = engine.db.set_inode_mtime(
+                                                        ent.attr.ino,
+                                                        i64::try_from(d.as_secs())
+                                                            .unwrap_or(i64::MAX),
+                                                        d.subsec_nanos(),
+                                                    ) {
+                                                        tracing::warn!(
+                                                            "backup: failed to record symlink mtime for inode {}: {e}",
+                                                            ent.attr.ino
+                                                        );
+                                                    }
+                                                }
                                             }
+                                            capture_xattrs(&engine.db, ent.attr.ino, path);
+                                        }
+                                        Err(e) => {
+                                            tracing::error!(
+                                                "backup: could not commit staged symlink {:?}: {e} — staged copy dropped",
+                                                path
+                                            );
+                                            let _ = engine
+                                                .unlink(
+                                                    req.clone(),
+                                                    parent_ino,
+                                                    std::ffi::OsStr::new(&staged_name),
+                                                )
+                                                .await;
+                                            backup_failures += 1;
                                         }
                                     }
-                                    capture_xattrs(&engine.db, ent.attr.ino, path);
                                 }
                                 Err(e) => {
                                     tracing::error!(

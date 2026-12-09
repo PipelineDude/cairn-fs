@@ -172,6 +172,7 @@ mod tests {
         let tmp = tpath("template-secret");
         std::fs::write(&tmp, b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").unwrap();
         assert!(resolve(Some("  "), Some(&tmp), false, None).is_err());
+        // A non-ASCII domain must be rejected too (the validator is ASCII-only).
         assert!(resolve(Some("имя!"), Some(&tmp), false, None).is_err());
         let too_long = "a".repeat(65);
         assert!(resolve(Some(&too_long), Some(&tmp), false, None).is_err());
