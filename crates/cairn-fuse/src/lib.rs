@@ -55,6 +55,15 @@ const fn map_req(req: &Request) -> cairn_core::types::Request {
     }
 }
 
+/// Internal backup staging names (`.cairn-staged-<pid>-<nanos>ns`) are
+/// reserved: a user-visible file with that name would be indistinguishable
+/// from a copy-on-write temporary left by an interrupted backup (hidden from
+/// verify and swept on the next run). The engine itself stays permissive
+/// because `backup` creates these names; the daemon refuses them from users.
+fn is_reserved_staging_name(name: &OsStr) -> bool {
+    name.to_string_lossy().starts_with(".cairn-staged-")
+}
+
 #[derive(Clone)]
 pub struct CairnFs(pub cairn_core::CairnEngine);
 
@@ -225,6 +234,9 @@ impl Filesystem for CairnFs {
         mode: u32,
         umask: u32,
     ) -> Result<ReplyEntry> {
+        if is_reserved_staging_name(name) {
+            return Err(Errno::from(libc::EPERM));
+        }
         let entry = self
             .0
             .mkdir(map_req(&req), parent, name, mode, umask)
@@ -245,6 +257,9 @@ impl Filesystem for CairnFs {
         mode: u32,
         rdev: u32,
     ) -> Result<ReplyEntry> {
+        if is_reserved_staging_name(name) {
+            return Err(Errno::from(libc::EPERM));
+        }
         let entry = self
             .0
             .mknod(map_req(&req), parent, name, mode, rdev)
@@ -279,6 +294,9 @@ impl Filesystem for CairnFs {
         newparent: u64,
         newname: &OsStr,
     ) -> Result<()> {
+        if is_reserved_staging_name(newname) {
+            return Err(Errno::from(libc::EPERM));
+        }
         self.0
             .rename(map_req(&req), parent, name, newparent, newname)
             .await
@@ -292,6 +310,9 @@ impl Filesystem for CairnFs {
         newparent: u64,
         newname: &OsStr,
     ) -> Result<ReplyEntry> {
+        if is_reserved_staging_name(newname) {
+            return Err(Errno::from(libc::EPERM));
+        }
         let entry = self
             .0
             .link(map_req(&req), ino, newparent, newname)
@@ -311,6 +332,9 @@ impl Filesystem for CairnFs {
         name: &OsStr,
         link: &OsStr,
     ) -> Result<ReplyEntry> {
+        if is_reserved_staging_name(name) {
+            return Err(Errno::from(libc::EPERM));
+        }
         let entry = self
             .0
             .symlink(map_req(&req), parent, name, link)
@@ -400,6 +424,9 @@ impl Filesystem for CairnFs {
         mode: u32,
         flags: u32,
     ) -> Result<ReplyCreated> {
+        if is_reserved_staging_name(name) {
+            return Err(Errno::from(libc::EPERM));
+        }
         let (entry, fh, flags_out) = self
             .0
             .create(map_req(&req), parent, name, mode, flags)

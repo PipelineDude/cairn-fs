@@ -68,7 +68,7 @@ pub type InodeInfo = (u32, u32, u32, u64, u32, i64, u32, u64);
 pub type FileChunkData = (String, usize, usize, Vec<u8>, i32, String);
 
 /// (name, inode_id, mode, node_hash) of one child, sorted by name — the unit
-/// an H15 Merkle inclusion chain walks level by level.
+/// an Merkle inclusion chain walks level by level.
 pub type ChildNode = (String, u64, u32, [u8; 32]);
 
 /// (name_key, name_enc, inode). `name_key` = plaintext name (normal) or hex keyed-hash
@@ -95,7 +95,7 @@ pub type DentryRowidPlus = (
 /// checks the return value of sqlite3_key_v2.
 /// used for ALL connection types (pool, snapshot temp, restore) for consistency.
 ///
-/// BF-04.12: `PRAGMA kdf_iter` must be issued AFTER keying — SQLCipher 4.5
+/// `PRAGMA kdf_iter` must be issued AFTER keying — SQLCipher 4.5
 /// silently ignores it when set before `key` (verified: a pragma-before-key
 /// archive and one with no pragma at all were both keyed with the default
 /// 256 000 iterations; a pragma-after-key archive opens in ~0.6 ms vs ~111 ms
@@ -156,7 +156,7 @@ pub struct SnapshotHistory {
 
 impl Db {
     /// the archive password, exposed so tooling can open restored
-    /// snapshot databases with the SAME credentials (H15 partial restore).
+    /// snapshot databases with the SAME credentials (partial restore).
     pub fn password(&self) -> Option<&SecretString> {
         self.pwd.as_ref()
     }
@@ -352,7 +352,7 @@ pub enum XattrFlag {
     Replace,
 }
 
-/// H10: Merkle root of a level; odd nodes duplicate the last; empty → fixed key.
+/// Merkle root of a level; odd nodes duplicate the last; empty → fixed key.
 fn merkle_hashes(hashes: &[[u8; 32]]) -> [u8; 32] {
     if hashes.is_empty() {
         return blake3::derive_key("cairn snapshot empty v1", b"");
@@ -403,7 +403,7 @@ impl Db {
         // pooled connection fail "file is not a database", and the caller only
         // saw a generic pool timeout after ~connection_timeout_secs of retries.
         //
-        // BF-04.12: the probe also decides the EFFECTIVE kdf_iter. Archives
+        // the probe also decides the EFFECTIVE kdf_iter. Archives
         // created before the pragma-order fix were always keyed with the
         // SQLCipher default 256 000, whatever CAIRN_KDF_ITER said; they must
         // keep opening, and every later connection (snapshot copies, restore)
@@ -501,7 +501,7 @@ impl Db {
             // Non-fatal on read-only mounts / CI environments; log and continue.
             tracing::warn!("chmod 0600 on {path} failed: {e}");
         }
-        // P2 #29h: honor the tuned busy timeout on the first connection too
+        // h: honor the tuned busy timeout on the first connection too
         // (the customizer applies it on every acquire); 15000 stays the default.
         conn.execute_batch(&format!(
             "PRAGMA journal_mode=WAL; PRAGMA busy_timeout={};",
@@ -522,7 +522,7 @@ impl Db {
         if existing_version < CURRENT_SCHEMA_VERSION {
             conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION}"))?;
         }
-        // P1 #10/#16 additive-column migration: pre-existing archives get the
+        // /#16 additive-column migration: pre-existing archives get the
         // new columns on first open; fresh archives already have them from
         // CREATE TABLE. pragma_table_info detection keeps this idempotent and
         // order-independent. user_version stays 1: nothing an older reader
@@ -620,7 +620,7 @@ impl Db {
                 created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
             );
 
-            -- P2 #29a: every dedup lookup filters on plaintext_hash
+            -- a: every dedup lookup filters on plaintext_hash
             -- (SELECT ... FROM chunk_index WHERE plaintext_hash = ?1). Without
             -- this index each chunk write full-scans chunk_index. Idempotent
             -- for pre-existing DBs, so user_version is not bumped.
@@ -704,7 +704,7 @@ impl Db {
         Ok(Self {
             pool,
             pwd: password.cloned(),
-            // BF-04.12: the EFFECTIVE value, which equals tuning.kdf_iter except
+            // the EFFECTIVE value, which equals tuning.kdf_iter except
             // for legacy archives that were keyed with the SQLCipher default.
             kdf_iter: effective_kdf,
         })
@@ -716,7 +716,7 @@ impl Db {
     /// intact. Used by `init --force` to reset an existing archive to empty.
     pub fn wipe_data(&self) -> Result<()> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Order does not matter (no FK enforcement), but list every data table so
         // a future table is a compile-visible omission here.
         //
@@ -769,7 +769,7 @@ impl Db {
         name_enc: Option<&[u8]>,
     ) -> Result<u64> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO inodes (mode, uid, gid, mtime_sec, mtime_nsec, size, nlink, rdev)
              VALUES (?1, ?2, ?3, strftime('%s','now'), 0, ?4, ?5, ?6)",
@@ -871,7 +871,7 @@ impl Db {
     /// chunks (inline set, chunks not yet cleared). An empty slice stores NULL.
     pub fn set_inline_and_clear_chunks(&self, ino: u64, data: &[u8]) -> rusqlite::Result<()> {
         let mut conn = self.pool_conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM file_chunks WHERE inode = ?1",
             rusqlite::params![ino],
@@ -901,7 +901,7 @@ impl Db {
         new_size: u64,
     ) -> rusqlite::Result<()> {
         let mut conn = self.pool_conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM file_chunks WHERE inode = ?1",
             rusqlite::params![ino],
@@ -941,7 +941,7 @@ impl Db {
             ));
         }
         let mut conn = self.pool_conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // 1. The straddle chunk (the one that spans the new size) is shortened.
         //    The new plain_len = new_size - offset (how many bytes from this
         //    chunk's start remain after truncation). The previous formula
@@ -985,7 +985,7 @@ impl Db {
         digest: &[u8; 32],
     ) -> rusqlite::Result<()> {
         let mut conn = self.pool_conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM file_chunks WHERE inode = ?1",
             rusqlite::params![ino],
@@ -1035,7 +1035,7 @@ impl Db {
         name_enc: Option<&[u8]>,
     ) -> Result<()> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO dentries (parent_inode, name, inode_id, name_enc) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![parent, name, inode_id, name_enc],
@@ -1192,7 +1192,7 @@ impl Db {
         chunks: &[(String, String, Vec<u8>, i32, String)],
     ) -> Result<()> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
             let mut stmt = tx.prepare(
                 "INSERT OR IGNORE INTO chunk_index (object_id, plaintext_hash, sym_key, comp_type, cipher) VALUES (?1, ?2, ?3, ?4, ?5)"
@@ -1289,7 +1289,7 @@ impl Db {
         chunks: &[(u64, usize, String, usize, i32)],
     ) -> Result<()> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO file_chunks (inode, offset, object_id, plain_len, comp_type)
@@ -1427,7 +1427,7 @@ impl Db {
         Ok(chunks)
     }
 
-    /// H12: every object_id this archive references (chunk_index rows) — the
+    /// every object_id this archive references (chunk_index rows) — the
     /// durability expectation set for an inventory/scrub.
     pub fn list_all_object_hashes(&self) -> Result<Vec<String>> {
         let conn = self.pool.get()?;
@@ -1440,7 +1440,7 @@ impl Db {
         Ok(out)
     }
 
-    /// H14: sum of stored (compressed-plaintext) sizes over every chunk_index
+    /// sum of stored (compressed-plaintext) sizes over every chunk_index
     /// row — the naive "stored without dedup accounting" figure.
     pub fn total_plain_bytes(&self) -> Result<u64> {
         let conn = self.pool.get()?;
@@ -1465,7 +1465,7 @@ impl Db {
                AND c.object_id NOT IN (SELECT hash_key FROM upload_queue) 
                AND (strftime('%s', 'now') - c.created_at) > ?1",
         )?;
-        // P2 #22: u64 hours * 3600 can overflow (debug panic / release wrap).
+        // u64 hours * 3600 can overflow (debug panic / release wrap).
         let grace_secs = grace_period_hours
             .checked_mul(3600)
             .ok_or_else(|| anyhow::anyhow!("grace period too large"))?;
@@ -1480,10 +1480,70 @@ impl Db {
     /// Every regular file as `(inode, recorded_size)`. Enumerates by inode (not
     /// dentry), so a hardlinked file is verified once. `0o170000`/`0o100000` are
     /// `S_IFMT`/`S_IFREG` — SQLite has no libc constants.
+    /// Remove backup staging inodes left behind by a killed `backup` run.
+    ///
+    /// Staged files are hidden copy-on-write temporaries named
+    /// `.cairn-staged-<pid>-<nanos>ns` and marked in incomplete_files from the
+    /// first byte until finalize; they are only valid while that backup runs. The archive flock serialises backups, so at sweep time any staged
+    /// dentry is garbage from a previous crash (the old per-file "sweep"
+    /// unlinked a freshly generated name and always missed the leftovers).
+    /// Only staged dentries are deleted; the inode itself (chunks, xattrs,
+    /// incomplete marker) is dropped only when no other name references it.
+    pub fn delete_staged_files(&self) -> Result<usize> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ids: Vec<u64> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT d.inode_id FROM dentries d \
+                 JOIN incomplete_files f ON f.inode = d.inode_id \
+                 WHERE d.name GLOB '.cairn-staged-*'",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, u64>(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        let mut removed = 0usize;
+        for ino in ids {
+            tx.execute(
+                "DELETE FROM dentries WHERE inode_id = ?1 AND name GLOB '.cairn-staged-*' \
+                 AND inode_id IN (SELECT inode FROM incomplete_files)",
+                rusqlite::params![ino],
+            )?;
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM dentries WHERE inode_id = ?1",
+                rusqlite::params![ino],
+                |r| r.get(0),
+            )?;
+            if remaining == 0 {
+                Self::delete_inode_internal(&tx, ino)?;
+                removed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     pub fn list_regular_files(&self) -> Result<Vec<(u64, u64)>> {
         let conn = self.pool.get()?;
-        let mut stmt =
-            conn.prepare("SELECT id, size FROM inodes WHERE (mode & 61440) = 32768 ORDER BY id")?;
+        // Exclude backup staging files (`.cairn-staged-<pid>-<nanos>ns`):
+        // internal copy-on-write temporaries, not user files. An inode is
+        // excluded only when ALL of its dentries are staged (a hardlink to a
+        // staged file under a real name stays verifiable); inodes with no
+        // dentry at all stay visible so orphan detection still sees them.
+        // GLOB (not LIKE) is case-sensitive: a user file `.CAIRN-STAGED-x`
+        // must not be hidden.
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.size FROM inodes i WHERE (i.mode & 61440) = 32768 \
+             AND NOT (EXISTS (SELECT 1 FROM incomplete_files f WHERE f.inode = i.id) \
+                      AND NOT EXISTS (SELECT 1 FROM dentries d \
+                                      WHERE d.inode_id = i.id \
+                                        AND d.name NOT GLOB '.cairn-staged-*') \
+                      AND EXISTS (SELECT 1 FROM dentries d2 WHERE d2.inode_id = i.id)) \
+             ORDER BY i.id",
+        )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
@@ -1584,22 +1644,27 @@ impl Db {
     }
 
     pub fn create_snapshot(&self, name: &str) -> Result<()> {
-        // use a single connection for both backup_to_bytes and
-        // the INSERT to avoid deadlock: two pool.get() calls from the same
-        // thread can deadlock when the pool is near capacity.
-        let mut conn = self.pool.get()?;
-        let db_data = self.backup_to_bytes_conn(&conn)?;
+        // Hold a pooled connection only for the VACUUM INTO itself: the frozen
+        // copy + Merkle walk below can take seconds on a large index, and a
+        // connection parked across them starves the pool.
+        // It is dropped before any second pool.get(); two SIMULTANEOUS
+        // checkouts from one thread could deadlock a near-capacity pool,
+        // sequential ones cannot.
+        let db_data = {
+            let conn = self.pool.get()?;
+            self.backup_to_bytes_conn(&conn)?
+        };
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
             .as_secs();
 
-        // H10: persist the Merkle tree root of the file tree so a fast snapshot
+        // persist the Merkle tree root of the file tree so a fast snapshot
         // diff can first compare roots (equal → identical tree, no deep walk).
         // None when the tree is not fully digests-able (e.g. symlinks/regions
         // without a stored file digest) — never a guess.
         //
-        // BF-04.5: the root MUST describe the frozen `db_data`, not whatever
+        // the root MUST describe the frozen `db_data`, not whatever
         // the live tree looks like a moment later. Compute it from the
         // extracted copy (temp file), so a concurrent write between the
         // VACUUM INTO and this step can no longer make the snapshot's root
@@ -1625,6 +1690,7 @@ impl Db {
         // Quota: guards against snapshot spam / storage exhaustion by a compromised
         // write-only host. 0 = no limit. Pinned at init via `snapshot_quota` config;
         // tunable at runtime via `CAIRN_SNAPSHOT_QUOTA`.
+        let mut conn = self.pool.get()?;
         let quota: i64 = std::env::var("CAIRN_SNAPSHOT_QUOTA")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1645,7 +1711,7 @@ impl Db {
                 anyhow::bail!("snapshot quota exceeded ({quota} snapshots per archive)");
             }
         }
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO snapshots (name, timestamp, db_data, tree_root) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![name, ts, db_data, tree_root],
@@ -1656,7 +1722,7 @@ impl Db {
         Ok(())
     }
 
-    /// H10: stored tree root of a snapshot (`None` when unavailable at creation).
+    /// stored tree root of a snapshot (`None` when unavailable at creation).
     pub fn snapshot_tree_root(&self, id: u64) -> Result<Option<[u8; 32]>> {
         let conn = self.pool.get()?;
         let res = conn.query_row(
@@ -1676,13 +1742,13 @@ impl Db {
         }
     }
 
-    /// H10: deterministic Merkle root over the file tree (hierarchical, sorted
+    /// deterministic Merkle root over the file tree (hierarchical, sorted
     /// children per directory; files bind their stored `file_digest`).  Returns
     /// `None` when the tree cannot be fully authenticated: a directory/regular
     /// file or symlink without a stored digest, or an unsupported kind (fifo/…).
     /// This deliberately errs towards "unavailable" instead of a false root.
     fn node_hash(&self, id: u64, name: &str, mode: u32) -> Result<Option<[u8; 32]>> {
-        // H10: only authenticated kinds and digests contribute; anything else
+        // only authenticated kinds and digests contribute; anything else
         // makes the whole root unavailable (None), never a guessed value.
         let kind = match mode & 0o170000 {
             0o040000 => 2u8,      // directory
@@ -1712,7 +1778,7 @@ impl Db {
         Ok(Some(*h.finalize().as_bytes()))
     }
 
-    /// H10: deterministic Merkle root over the file tree. `None` when the tree
+    /// deterministic Merkle root over the file tree. `None` when the tree
     /// cannot be fully authenticated (a file without its stored digest, or an
     /// unsupported kind like a symlink/fifo).
     pub fn tree_root(&self) -> Result<Option<[u8; 32]>> {
@@ -1725,7 +1791,7 @@ impl Db {
 
     /// children (name, id, mode) of `parent`, sorted by name.
     pub fn children_hashes(&self, parent: u64) -> Result<Option<Vec<[u8; 32]>>> {
-        // BF-04.6: collect the child list FIRST and release the pooled
+        // collect the child list FIRST and release the pooled
         // connection before recursing — holding it across `node_hash` consumed
         // one connection per tree level and deadlocked trees deeper than the
         // pool (reproduced with a 2-connection pool, depth 2).
@@ -1759,13 +1825,13 @@ impl Db {
         Ok(Some(out))
     }
 
-    /// H15: children of `parent` as (name, id, mode, node_hash) tuples, sorted
+    /// children of `parent` as (name, id, mode, node_hash) tuples, sorted
     /// by name — the input an inclusion proof needs, so the caller can locate
     /// the child's index and verify its merkle membership against the merkle
     /// root the parent's node hash binds.  `None` when any child lacks an
     /// authenticated node hash (same rule as `children_hashes`).
     pub fn children_nodes(&self, parent: u64) -> Result<Option<Vec<ChildNode>>> {
-        // BF-04.6: same connection-release rule as `children_hashes`.
+        // same connection-release rule as `children_hashes`.
         let children: Vec<(String, u64, u32)> = {
             let conn = self.pool.get()?;
             let mut stmt = conn.prepare(
@@ -2122,7 +2188,7 @@ impl Db {
 
     pub fn delete_snapshot(&self, snap_id: u64) -> Result<Option<(String, u64)>> {
         // Return (name, timestamp) of the deleted snapshot so retention callers
-        // can react explicitly (e.g. re-anchor the H15 checkpoint) instead of
+        // can react explicitly (e.g. re-anchor the checkpoint) instead of
         // guessing. Ok(None) when the id did not exist.
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2161,7 +2227,7 @@ impl Db {
     /// every deleted row; ids that did not exist are skipped silently.
     pub fn delete_snapshots(&self, ids: &[u64]) -> Result<Vec<(u64, String, u64)>> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut deleted = Vec::new();
         {
             let mut get = tx.prepare("SELECT name, timestamp FROM snapshots WHERE id = ?1")?;
@@ -2202,7 +2268,7 @@ impl Db {
     /// snapshot list changed between planning and applying.
     pub fn snapshot_history(&self) -> Result<SnapshotHistory> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let archive_id: Option<String> = tx
             .query_row(
                 "SELECT value FROM config WHERE key = 'archive_id'",
@@ -2328,7 +2394,7 @@ impl Db {
         tags_json: Option<&str>,
     ) -> Result<()> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM snapshots WHERE id=?1)",
             [id],
@@ -2508,15 +2574,15 @@ impl Db {
             "UPDATE inodes SET size = ?1 WHERE id = ?2",
             rusqlite::params![size, id],
         )?;
-        // Size is part of the layout binding (and of the H09 size binding),
+        // Size is part of the layout binding (and of the size binding),
         // so a bare size change demotes the content digest to pending and
-        // rebinds the structure — the fallocate-grow window (P1 #17) becomes
+        // rebinds the structure — the fallocate-grow window () becomes
         // an explicit, visible pending state instead of a silent None.
         Self::rebind_layout(&conn, id)?;
         Ok(())
     }
 
-    /// H09: persist the whole-file digest in the (protected) index metadata so
+    /// persist the whole-file digest in the (protected) index metadata so
     /// a later restore can prove the reconstructed bytes, order and size.
     pub fn set_file_digest(&self, id: u64, digest: &[u8; 32]) -> Result<()> {
         self.pool.get()?.execute(
@@ -2526,16 +2592,16 @@ impl Db {
         Ok(())
     }
 
-    // ── P1 #10: key-independent LAYOUT binding ──────────────────────────
-    // The H09 content digest is blind to a deleted file_chunks row over
+    // ── key-independent LAYOUT binding ──────────────────────────
+    // The content digest is blind to a deleted file_chunks row over
     // former zeros: `file_digest_from_spans` re-hashes the gap as zeros and
-    // the digest matches (fleet review audit #41). The struct digest binds the
+    // the digest matches. The struct digest binds the
     // exact stored layout instead — size, inline blob, and every
     // (object_id, offset, plain_len, comp_type) row — and needs no key to
     // recompute. Every layout mutator rebinds it IN THE SAME TRANSACTION, so
     // a stale binding is impossible by construction.
     //
-    // ── P1 #16: digest_status lifecycle ─────────────────────────────────
+    // ── digest_status lifecycle ─────────────────────────────────
     // 0 = never bound (legacy / never finalized), 1 = digest describes the
     // current bytes, 2 = PENDING: content mutated where no recompute was
     // possible (pub-key-only grow/punch/non-contig) — verify reports the file
@@ -2670,12 +2736,12 @@ impl Db {
         Ok(ids)
     }
 
-    /// `verify --repair-index` backend (P1 #10): backfill struct digests for
+    /// `verify --repair-index` backend (): backfill struct digests for
     /// files written by older cairn (never bound). Binds the CURRENT layout;
     /// run it while the archive is known good.
     pub fn rebind_all_struct_digests(&self) -> Result<usize> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ids: Vec<u64> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM inodes WHERE (mode & 61440) = 32768",
@@ -2692,8 +2758,8 @@ impl Db {
         Ok(n)
     }
 
-    /// H09: read the stored whole-file digest; `None` when the file was never
-    /// finalized with a digest (pre-H09 archives / inline edge cases).
+    /// read the stored whole-file digest; `None` when the file was never
+    /// finalized with a digest (pre-archives / inline edge cases).
     pub fn get_file_digest(&self, id: u64) -> Result<Option<[u8; 32]>> {
         let conn = self.pool.get()?;
         let res = conn.query_row(
@@ -2879,7 +2945,7 @@ impl Db {
         enforce_empty_dir: bool,
     ) -> Result<(u64, u32)> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let mut stmt =
             tx.prepare("SELECT inode_id FROM dentries WHERE parent_inode = ?1 AND name = ?2")?;
@@ -2992,7 +3058,7 @@ impl Db {
             // archives, an external alias of a directory) — deleting it here
             // silently erased every name outside the tree AND, combined with
             // the chunk/inode deletes below, destroyed the shared content
-            // (fleet review 2026-11-29, P0 #1).
+            // 
             "DELETE FROM dentries WHERE parent_inode IN (SELECT id FROM _descendants)",
             [],
         )?;
@@ -3039,7 +3105,7 @@ impl Db {
         newname_enc: Option<&[u8]>,
     ) -> Result<Option<(u64, u32)>> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // 1. Resolve the source inode (must exist).
         let mut src_stmt =
@@ -3178,7 +3244,7 @@ impl Db {
         // Single transaction: previously each attribute was a separate `execute`
         // (separate commit), so a crash mid-`setattr` could leave the inode with
         // mode updated but size/truncate not yet applied (or vice versa).
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(m) = mode {
             tx.execute(
                 "UPDATE inodes SET mode = ?1 WHERE id = ?2",
@@ -3226,7 +3292,7 @@ impl Db {
     ) -> std::result::Result<(), XattrError> {
         // wrap in a transaction to close the TOCTOU race window.
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // only "no such row" means "not present"; any OTHER DB error must
         // propagate, not be coerced to `None` by `.ok()`. With `.ok()` a busy/locked
         // DB read looked like "absent" — a `Create` would proceed and a `Replace`
@@ -3315,12 +3381,12 @@ impl Db {
 }
 
 impl Db {
-    // P2 #26: promoted out of #[cfg(test)] so a failed symlink inline-write in
+    // promoted out of #[cfg(test)] so a failed symlink inline-write in
     // cairn-core can roll back the just-created inode (delete_dentry already
     // existed as a production helper).
     pub fn delete_inode(&self, id: u64) -> anyhow::Result<()> {
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         Self::delete_inode_internal(&tx, id)?;
         tx.commit()?;
         Ok(())
@@ -3961,7 +4027,7 @@ mod tests {
         assert!(db.tree_root().unwrap().is_some());
     }
 
-    // BF-04.5: the persisted root must equal the root of the extracted copy
+    // the persisted root must equal the root of the extracted copy
     // (the bytes the snapshot actually carries), for every snapshot.
     #[test]
     fn snapshot_root_matches_the_frozen_copy() {
@@ -3989,7 +4055,7 @@ mod tests {
         }
     }
 
-    // BF-04.6: tree walks must not hold one pooled connection per recursion
+    // tree walks must not hold one pooled connection per recursion
     // level. With max_connections = 2 a depth-5 tree used to deadlock until the
     // connection timeout; the walk must complete on the tiny pool.
     #[test]
@@ -4085,7 +4151,7 @@ mod tests {
         );
     }
 
-    // BF-04.12: kdf_iter must actually change the key derivation (before the
+    // kdf_iter must actually change the key derivation (before the
     // fix the pragma was issued before `key` and silently ignored), and a
     // mismatched value must refuse to open instead of silently using 256000.
     #[test]
@@ -4113,7 +4179,7 @@ mod tests {
         assert!(wrong.is_err(), "mismatched kdf_iter must refuse to open");
     }
 
-    // BF-04.12 migration: archives created before the pragma-order fix were
+    // migration: archives created before the pragma-order fix were
     // keyed with the SQLCipher default regardless of CAIRN_KDF_ITER. They must
     // keep opening, and the handle must report the EFFECTIVE value so snapshot
     // copies and partial restores derive the same key.
@@ -4165,6 +4231,129 @@ mod tests {
         assert!(
             Db::new_with_tuning(path.to_str().unwrap(), Some(&wrong), &tuning).is_err(),
             "a wrong password must never open a kdf-tuned archive"
+        );
+    }
+
+    // Staging leftovers from a killed backup: an all-staged inode must not be
+    // listed as archive content (verify/scrub), a second real name keeps the
+    // inode visible, the prefix match is case-sensitive, and the sweep removes
+    // the garbage without touching real files.
+    #[test]
+    fn staged_files_hidden_from_listing_and_swept() {
+        let tdir = tempfile::tempdir().unwrap();
+        let db = Db::new(tdir.path().join("staged.db").to_str().unwrap(), None).unwrap();
+        let d = 1u64;
+
+        let real = db
+            .insert_inode_with_dentry(libc::S_IFREG | 0o644, 0, 0, 10, 1, 0, d, "real.bin", None)
+            .unwrap();
+        db.insert_file_chunk(real, 0, "obj-real", 10, 0).unwrap();
+
+        let staged = db
+            .insert_inode_with_dentry(
+                libc::S_IFREG | 0o644,
+                0,
+                0,
+                20,
+                1,
+                0,
+                d,
+                ".cairn-staged-7-123ns",
+                None,
+            )
+            .unwrap();
+        db.insert_file_chunk(staged, 0, "obj-staged", 20, 0)
+            .unwrap();
+        // every byte written into a staged inode happens under this marker
+        db.mark_file_incomplete(staged).unwrap();
+
+        // a USER file whose name merely looks like a staging temp: complete
+        // (no incomplete marker), so it must stay listed and survive the sweep
+        let lookalike = db
+            .insert_inode_with_dentry(
+                libc::S_IFREG | 0o644,
+                0,
+                0,
+                25,
+                1,
+                0,
+                d,
+                ".cairn-staged-user-file",
+                None,
+            )
+            .unwrap();
+        db.insert_file_chunk(lookalike, 0, "obj-lookalike", 25, 0)
+            .unwrap();
+
+        let linked = db
+            .insert_inode_with_dentry(libc::S_IFREG | 0o644, 0, 0, 30, 1, 0, d, "final.bin", None)
+            .unwrap();
+        db.insert_file_chunk(linked, 0, "obj-linked", 30, 0).unwrap();
+        db.insert_dentry_with_nlink_increment(d, ".cairn-staged-8-456ns", linked, None)
+            .unwrap();
+
+        let upper = db
+            .insert_inode_with_dentry(
+                libc::S_IFREG | 0o644,
+                0,
+                0,
+                40,
+                1,
+                0,
+                d,
+                ".CAIRN-STAGED-evil",
+                None,
+            )
+            .unwrap();
+        db.insert_file_chunk(upper, 0, "obj-upper", 40, 0).unwrap();
+
+        let listed: Vec<u64> = db
+            .list_regular_files()
+            .unwrap()
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert!(listed.contains(&real));
+        assert!(!listed.contains(&staged), "all-staged inode must be hidden");
+        assert!(
+            listed.contains(&linked),
+            "a real second name keeps the inode visible"
+        );
+        assert!(
+            listed.contains(&upper),
+            "the staged prefix match must be case-sensitive"
+        );
+        assert!(
+            listed.contains(&lookalike),
+            "a complete user file with a staged-looking name must stay listed"
+        );
+
+        assert_eq!(
+            db.delete_staged_files().unwrap(),
+            1,
+            "only the all-staged inode is swept"
+        );
+        assert!(
+            db.get_inodes_using_chunk("obj-staged").unwrap().is_empty(),
+            "swept inode chunks must be deleted"
+        );
+        assert_eq!(db.get_inodes_using_chunk("obj-real").unwrap(), vec![real]);
+        assert_eq!(
+            db.get_inodes_using_chunk("obj-linked").unwrap(),
+            vec![linked]
+        );
+        assert_eq!(db.get_inodes_using_chunk("obj-upper").unwrap(), vec![upper]);
+        assert_eq!(
+            db.get_inodes_using_chunk("obj-lookalike").unwrap(),
+            vec![lookalike],
+            "a complete user file must never be swept"
+        );
+        assert!(
+            db.list_regular_files()
+                .unwrap()
+                .into_iter()
+                .any(|(i, _)| i == linked),
+            "sweeping a staged alias must not delete the inode behind a real name"
         );
     }
 }

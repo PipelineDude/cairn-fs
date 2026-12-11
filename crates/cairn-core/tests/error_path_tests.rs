@@ -14,12 +14,30 @@ use tokio::sync::Mutex;
 
 async fn setup_engine(max_file_size: u64) -> (CairnEngine, TempDir) {
     let temp_dir = tempfile::tempdir().unwrap();
-    use age::secrecy::ExposeSecret;
-    let id = age::x25519::Identity::generate();
+
+        // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+        // legacy age-X25519 path was removed).
+        use ml_kem::{EncodedSizeUser, KemCore};
+        use rand::RngCore;
+        let mut hy_rng = rand::rngs::OsRng;
+        let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+        let mut hy_xs = [0u8; 32];
+        hy_rng.fill_bytes(&mut hy_xs);
+        let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+        let priv_key_val = format!(
+            "cairn-pq-v1\n{}\n{}\n",
+            hex::encode(hy_xs),
+            hex::encode(hy_dk.as_bytes().as_slice())
+        );
+        let pub_key_str = format!(
+            "cairn-pq-v1\n{}\n{}\n",
+            hex::encode(hy_xp),
+            hex::encode(hy_ek.as_bytes().as_slice())
+        );
     let pubp = temp_dir.path().join("pub.pem");
     let privp = temp_dir.path().join("priv.pem");
-    std::fs::write(&pubp, id.to_public().to_string()).unwrap();
-    std::fs::write(&privp, id.to_string().expose_secret()).unwrap();
+    std::fs::write(&pubp, pub_key_str).unwrap();
+    std::fs::write(&privp, priv_key_val).unwrap();
 
     let db = Arc::new(
         cairn_index::Db::new(temp_dir.path().join("t.db").to_str().unwrap(), None).unwrap(),

@@ -1,11 +1,11 @@
-// H13: read-only replication audit across two durable stores.
+// inventory — missing/corrupt/unreferenced against the durable store.
+// Cloud-gated: needs opendal Memory operator so objects are listable/readable.
 #![cfg(feature = "cloud-storage")]
 
 use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use age::secrecy::ExposeSecret;
 use cairn_core::types::*;
 use cairn_core::{BackupStats, CairnEngine};
 use cairn_index::Db;
@@ -14,13 +14,29 @@ use lru::LruCache;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
-async fn setup_engine() -> (CairnEngine, TempDir, opendal::Operator, opendal::Operator) {
+async fn setup_engine() -> (CairnEngine, TempDir, opendal::Operator) {
     let temp_dir = tempfile::tempdir().unwrap();
     let pub_path = temp_dir.path().join("pub.pem");
     let priv_path = temp_dir.path().join("priv.pem");
-    let identity = age::x25519::Identity::generate();
-    let priv_key_val = identity.to_string().expose_secret().to_string();
-    let pub_key_str = identity.to_public().to_string();
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     std::fs::write(&pub_path, pub_key_str).unwrap();
     std::fs::write(&priv_path, priv_key_val).unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -39,9 +55,8 @@ async fn setup_engine() -> (CairnEngine, TempDir, opendal::Operator, opendal::Op
         256 * 1024,
     )
     .unwrap();
-    let op0 = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
-    let op1 = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
-    let ops = vec![op0.clone(), op1.clone()];
+    let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+    let ops = vec![op.clone()];
     let store = Arc::new(cairn_store::CairnStore::new(
         cache_dir.clone(),
         ops.clone(),
@@ -52,7 +67,7 @@ async fn setup_engine() -> (CairnEngine, TempDir, opendal::Operator, opendal::Op
         cache_dir,
         crypto: Arc::new(crypto_ctx),
         store,
-        op: Some(op0.clone()),
+        op: Some(op.clone()),
         operators: ops,
         raid_mode: "1".to_string(),
         skip_read_verify: false,
@@ -79,12 +94,12 @@ async fn setup_engine() -> (CairnEngine, TempDir, opendal::Operator, opendal::Op
         gc_running: Arc::new(Mutex::new(())),
     };
     engine.init(Request::default()).await.unwrap();
-    (engine, temp_dir, op0, op1)
+    (engine, temp_dir, op)
 }
 
 #[tokio::test]
-async fn replication_audit_flags_missing_and_corrupt_replicas_per_store() {
-    let (engine, _dir, op0, op1) = setup_engine().await;
+async fn inventory_reports_missing_and_corrupt_and_no_unreferenced() {
+    let (engine, _dir, op) = setup_engine().await;
     let req = Request::default();
     let (entry, fh, _) = engine
         .create(req.clone(), 1, OsStr::new("f.bin"), 0o100644, 0)
@@ -104,44 +119,42 @@ async fn replication_audit_flags_missing_and_corrupt_replicas_per_store() {
         .await
         .unwrap();
 
-    // Healthy: both stores carry byte-exact replicas of every object.
-    let audit = engine.replication_audit().await.unwrap();
-    assert!(audit.missing.is_empty(), "missing: {:?}", audit.missing);
-    assert!(audit.corrupt.is_empty(), "corrupt: {:?}", audit.corrupt);
-
-    let object = engine.db.list_all_object_hashes().unwrap().remove(0);
-    let path = format!("chunks/{object}");
-
-    // Store #1 loses the replica -> audit must name (<id>, 1) as missing,
-    // while store #0 stays verified.
-    op1.delete(&path).await.unwrap();
-    let audit = engine.replication_audit().await.unwrap();
+    // A clean archive: every referenced object present, none corrupt.
+    let clean = engine.archive_inventory().await.unwrap();
+    assert!(clean.missing.is_empty(), "missing: {:?}", clean.missing);
+    assert!(clean.corrupt.is_empty(), "corrupt: {:?}", clean.corrupt);
     assert!(
-        audit
-            .missing
-            .iter()
-            .any(|(id, idx)| id == &object && *idx == 1),
-        "missing flags store 1: {:?}",
-        audit.missing
-    );
-    assert!(
-        audit
-            .verified
-            .iter()
-            .any(|(id, idx)| id == &object && *idx == 0),
-        "store 0 remains verified"
+        clean.unreferenced.is_empty(),
+        "unreferenced: {:?}",
+        clean.unreferenced
     );
 
-    // Store #1 carries WRONG bytes -> corrupt, never "assumed present".
-    op1.write(&path, b"wrong bytes".to_vec()).await.unwrap();
-    let audit = engine.replication_audit().await.unwrap();
+    // Corrupt one durable object -> corrupt set names it.
+    let hashes = engine.db.list_all_object_hashes().unwrap();
+    let victim = hashes[0].clone();
+    let path = format!("chunks/{victim}");
+    let mut blob = op.read(&path).await.unwrap().to_vec();
+    let last = blob.len() - 1;
+    blob[last] ^= 0x01;
+    op.write(&path, blob).await.unwrap();
+    let report = engine.archive_inventory().await.unwrap();
     assert!(
-        audit
-            .corrupt
-            .iter()
-            .any(|(id, idx)| id == &object && *idx == 1),
-        "corrupt flags store 1: {:?}",
-        audit.corrupt
+        report.corrupt.contains(&victim),
+        "corrupt: {:?}",
+        report.corrupt
     );
-    assert!(op0.stat(&path).await.is_ok());
+    assert!(
+        report.missing.is_empty(),
+        "missing after corrupt: {:?}",
+        report.missing
+    );
+
+    // Delete one object -> missing set names it.
+    op.delete(&path).await.unwrap();
+    let report = engine.archive_inventory().await.unwrap();
+    assert!(
+        report.missing.contains(&victim),
+        "missing: {:?}",
+        report.missing
+    );
 }

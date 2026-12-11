@@ -1,4 +1,4 @@
-//! P2 #32: `zeroize_keys()` must clear the pending (not-yet-persisted)
+//! `zeroize_keys()` must clear the pending (not-yet-persisted)
 //! wrapped-KEK envelope too, not just the KEK/passphrase/priv-key slots.
 
 #[test]

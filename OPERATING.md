@@ -209,7 +209,7 @@ without the master key — that is the ransomware protection; run it from a trus
   non-atomic window is documented in ARCHITECTURE.
 - Kill-9 / power loss loses at most the last un-`fsync`'d write, never a corrupt file
   (`ARCHITECTURE.md` → *Crash & failure consistency*). An interrupted `backup` resumes on re-run;
-  incomplete mid-file is flagged by `verify` (F-19).
+  incomplete mid-file is flagged by `verify` ().
 - **Index is SPOF:** **copy** the `.db` (and password custody) separately from chunks —
   `backup --index-backup DIR`, `index-backup DIR`, or `CAIRN_INDEX_BACKUP`. Losing the index or
   password makes chunks unusable; **do not** try to rebuild the tree from ciphertext chunks.

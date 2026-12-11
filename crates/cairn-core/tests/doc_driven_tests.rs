@@ -6,7 +6,6 @@
 //! 3. Losing priv.pem → asymmetric backups unrecoverable
 //! 4. Append-only: snapshot rollback and gc refused even with private key
 
-use age::secrecy::ExposeSecret;
 use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,9 +21,27 @@ fn make_asymmetric_archive() -> Result<(tempfile::TempDir, PathBuf, Arc<cairn_se
     let db_path = tmp.path().join("archive.db");
 
     // Generate a keypair.
-    let identity = age::x25519::Identity::generate();
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     let pub_path = tmp.path().join("pub.pem");
-    std::fs::write(&pub_path, identity.to_public().to_string().as_bytes())?;
+    std::fs::write(&pub_path, pub_key_str.as_bytes())?;
 
     // Init with pub-key only (no priv key) → write-only mode.
     cairn_index::Db::new(db_path.to_str().unwrap(), None)?;
@@ -110,15 +127,32 @@ fn doc_hide_names_dentry_name_is_encrypted_not_plaintext() -> Result<()> {
     let (_tmp, _db_path) = make_symmetric_archive()?;
 
     // Create a crypto ctx with full keypair.
-    let identity = age::x25519::Identity::generate();
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     let pub_path = tempfile::NamedTempFile::new()?;
-    std::fs::write(pub_path.path(), identity.to_public().to_string().as_bytes())?;
-    // age identities aren't written with a `to_file` helper — write the secret-encoded key to a
-    // temp file ourselves (same data CryptoCtx::new reads back).
+    std::fs::write(pub_path.path(), pub_key_str.as_bytes())?;
+    // (the hybrid keypair is generated inline — no temp-file helper needed).
     let priv_path = tempfile::NamedTempFile::new()?;
     std::fs::write(
         priv_path.path(),
-        identity.to_string().expose_secret().as_bytes(),
+        priv_key_val.as_bytes(),
     )?;
 
     // hide_names is a builder flag — with it on, encrypt_name produces the
@@ -165,9 +199,27 @@ fn doc_hide_names_dentry_name_not_readable_without_private_key() -> Result<()> {
     // readable only with the private key."
     let (_tmp, _db_path, _crypto) = make_asymmetric_archive()?;
 
-    let identity = age::x25519::Identity::generate();
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     let pub_path = tempfile::NamedTempFile::new()?;
-    std::fs::write(pub_path.path(), identity.to_public().to_string().as_bytes())?;
+    std::fs::write(pub_path.path(), pub_key_str.as_bytes())?;
 
     // CryptoCtx with pub-key only (no priv key).
     let crypto = Arc::new(
@@ -205,9 +257,27 @@ fn doc_hide_names_dentry_name_not_readable_without_private_key() -> Result<()> {
 fn doc_losing_privkey_asymmetric_backups_unrecoverable() -> Result<()> {
     // THREAT_MODEL.md: "Losing priv.pem means losing every asymmetric backup — there is no
     // recovery path, by design."
-    let identity = age::x25519::Identity::generate();
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     let pub_path = tempfile::NamedTempFile::new()?;
-    std::fs::write(pub_path.path(), identity.to_public().to_string().as_bytes())?;
+    std::fs::write(pub_path.path(), pub_key_str.as_bytes())?;
 
     // Encrypt some data with the public key.
     let crypto = Arc::new(cairn_seal::CryptoCtx::new(

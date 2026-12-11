@@ -4,7 +4,7 @@
 # Every cairn invocation below is copy-pasted from README.md / OPERATING.md with
 # only paths/passwords substituted. If you change an example in the docs, change
 # it here too — this gate exists because the docs once drifted into sequences
-# that failed at every step (FINDINGS F-4: flag order, init without password,
+# that failed at every step (FINDINGS flag order, init without password,
 # key model pinned at init).
 #
 # Usage: tests/docs_smoke.sh [path-to-cairn-binary]
@@ -103,6 +103,9 @@ rm -f share_*.bin
     && ( "$GEN" combine "$W/recovered.pem" share_1.bin share_3.bin >/dev/null 2>&1 ) \
     && ok "§5 gen_keys split/combine" || fail "§5 shamir"
 "$BIN" backup.db append-only --pub-key pub.pem >/dev/null 2>&1 \
+    && fail "§6 append-only accepted without the master key" \
+    || ok "§6 append-only refused without master key"
+"$BIN" backup.db append-only --pub-key pub.pem --priv-key priv.pem >/dev/null 2>&1 \
     && ok "§6 append-only" || fail "§6 append-only"
 "$BIN" backup.db status --pub-key pub.pem >/dev/null 2>&1 \
     && ok "§7 status" || fail "§7 status"

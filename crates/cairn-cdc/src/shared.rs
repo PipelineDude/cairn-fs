@@ -44,7 +44,7 @@ pub struct SharedChunkOutcome {
     /// The shared record (published winner) for index/read wiring.
     pub record: cairn_store::shared_dedup::SharedDedupRecord,
     /// The sealed chunk-key record re-wrapped with THIS archive's key
-    /// (P0 #3 fix): lets the archive read the chunk through the archive-key
+    /// (fix): lets the archive read the chunk through the archive-key
     /// path if the domain path later fails (domain secret lost/rotated).
     pub archive_wrapped_key: Option<Vec<u8>>,
 }
@@ -86,7 +86,7 @@ pub async fn publish_shared_chunk(
         &cfg.holder_id,
     )?;
 
-    // BF-04.10: look the content up BEFORE sealing. Sealing first and adopting
+    // look the content up BEFORE sealing. Sealing first and adopting
     // after the race (the old order) persisted a fresh loser object — and a
     // cache entry for it — on every repeat write of identical content, with no
     // GC for any of them. The winner's record is fully verified here (key
@@ -122,7 +122,7 @@ pub async fn publish_shared_chunk(
                 &content_id,
                 &cfg.holder_id,
             )?;
-            // P0 #3: re-wrap the winner's sealed record with OUR archive key
+            // re-wrap the winner's sealed record with OUR archive key
             // (we hold the record plaintext via the domain unwrap above, so this
             // works without the publisher's key).
             let awb = crypto
@@ -241,7 +241,7 @@ pub async fn publish_shared_chunk(
         &cfg.holder_id,
     )?;
 
-    // P0 #3: archive-key re-wrap of the winner's record (see above).
+    // archive-key re-wrap of the winner's record (see above).
     let awb_final = crypto
         .rewrap_sealed_record_with_archive_key(winner_key.as_ref())
         .ok();
@@ -391,7 +391,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn repeated_writes_do_not_accumulate_loser_objects() {
-        // BF-04.10: identical repeats must not leave a fresh sealed object per
+        // identical repeats must not leave a fresh sealed object per
         // call (the old seal-first order did, with no GC for the losers).
         let base = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();

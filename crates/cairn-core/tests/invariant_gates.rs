@@ -1,8 +1,8 @@
-// P2 regression gates:
-//  #20 mknod normalizes a bare perm mode (no S_IFMT) to a visible regular inode.
-//  #21 symlink rejects targets > PATH_MAX at creation (ENAMETOOLONG).
-//  #24 merkle_root_consistent(&[]) returns the zero root instead of panicking.
-//  #26 symlink inline-write failure rolls back the dangling dentry + inode.
+// Regression gates:
+//  mknod normalizes a bare perm mode (no S_IFMT) to a visible regular inode.
+//  symlink rejects targets > PATH_MAX at creation (ENAMETOOLONG).
+//  merkle_root_consistent(&[]) returns the zero root instead of panicking.
+//  symlink inline-write failure rolls back the dangling dentry + inode.
 
 use cairn_core::CairnEngine;
 use cairn_core::types::*;
@@ -18,10 +18,26 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
     let temp_dir = tempfile::tempdir().unwrap();
     let pub_path = temp_dir.path().join("pub.pem");
     let priv_path = temp_dir.path().join("priv.pem");
-    use age::secrecy::ExposeSecret;
-    let identity = age::x25519::Identity::generate();
-    let priv_key_val = identity.to_string().expose_secret().to_string();
-    let pub_key_str = identity.to_public().to_string();
+
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     std::fs::write(&pub_path, pub_key_str).unwrap();
     std::fs::write(&priv_path, priv_key_val).unwrap();
     // file-backed DB (like production) — a pooled `:memory:` SQLite DB is
@@ -86,7 +102,7 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
 /// #20: a bare perm mode with no S_IFMT bits is normalized so the resulting
 /// inode carries S_IFREG and stays visible to list/verify/gc.
 #[tokio::test]
-async fn p2_20_mknod_mode_normalized() {
+async fn mknod_mode_normalized() {
     let (engine, _dir) = setup_engine().await;
     let req = Request::default();
     let r = engine
@@ -104,7 +120,7 @@ async fn p2_20_mknod_mode_normalized() {
 /// #21: a symlink target longer than PATH_MAX is rejected at creation with
 /// ENAMETOOLONG, so an unreadable symlink can never be planted.
 #[tokio::test]
-async fn p2_21_symlink_target_path_max() {
+async fn symlink_target_path_max() {
     let (engine, _dir) = setup_engine().await;
     let req = Request::default();
     let target = "a".repeat(5000);
@@ -126,7 +142,7 @@ async fn p2_21_symlink_target_path_max() {
 /// #24: an empty leaf set returns the zero root (the "no leaves" sentinel) and
 /// does not panic; two leaves still produce a nonzero root.
 #[tokio::test]
-async fn p2_24_merkle_empty_no_panic() {
+async fn merkle_empty_no_panic() {
     let empty = cairn_core::hashing::merkle_root_consistent(&[]);
     assert_eq!(empty, [0u8; 32], "empty input must return the zero root");
     let two = cairn_core::hashing::merkle_root_consistent(&[[1u8; 32], [2u8; 32]]);
@@ -136,10 +152,10 @@ async fn p2_24_merkle_empty_no_panic() {
 /// #26 happy-path sanity: a normal (short, inline) symlink round-trips and the
 /// created dentry + inode are consistent (no dangling dentry). A real SQLite
 /// write failure is not injectable from an integration test, so the rollback's
-/// error detection is pinned unit-side by `p2_26_task_db_error_is_not_success`
+/// error detection is pinned unit-side by `task_db_error_is_not_success`
 /// (a DB error inside spawn_blocking must not look like success).
 #[tokio::test]
-async fn p2_26_symlink_rollback() {
+async fn symlink_rollback() {
     let (engine, _dir) = setup_engine().await;
     let req = Request::default();
     let r = engine

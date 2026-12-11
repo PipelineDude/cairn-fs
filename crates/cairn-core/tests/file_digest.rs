@@ -1,10 +1,9 @@
-// H09: whole-file digest is stored in the protected index at finalize and can
+// whole-file digest is stored in the protected index at finalize and can
 // prove a successful restore (content, ORDER and SIZE of individually-correct
 // chunks).  Offline engine tests: real file-backed DB + keys, no cloud.
 use std::ffi::OsStr;
 use std::sync::Arc;
 
-use age::secrecy::ExposeSecret;
 use cairn_core::hashing;
 use cairn_core::types::*;
 use cairn_core::{BackupStats, CairnEngine};
@@ -19,9 +18,25 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
     let temp_dir = tempfile::tempdir().unwrap();
     let pub_path = temp_dir.path().join("pub.pem");
     let priv_path = temp_dir.path().join("priv.pem");
-    let identity = age::x25519::Identity::generate();
-    let priv_key_val = identity.to_string().expose_secret().to_string();
-    let pub_key_str = identity.to_public().to_string();
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     std::fs::write(&pub_path, pub_key_str).unwrap();
     std::fs::write(&priv_path, priv_key_val).unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -267,7 +282,7 @@ async fn verify_all_reports_healthy_tree_and_detects_one_tampered_file() {
 }
 
 // ----------------------------------------------------------------------
-// BF-04.1 (audit 2026-09-17): every size/content mutation must refresh the
+// (audit 2026-09-17): every size/content mutation must refresh the
 // stored digest, not only release/fsync.  Before this, `tree_root()` and
 // `verify_file_digest()` kept binding bytes the file no longer had.
 // ----------------------------------------------------------------------
@@ -338,7 +353,7 @@ async fn fallocate_grow_refreshes_the_stored_digest() {
 async fn fallocate_punch_hole_refreshes_the_stored_digest() {
     // Punch a WHOLE middle chunk of a multi-chunk file (600 KiB -> three
     // chunker windows) so the tested path is the digest refresh, not the
-    // known partial-chunk limitation tracked as BF-04.11.
+    // known partial-chunk limitation tracked as .
     let (engine, _dir) = setup_engine().await;
     let bytes: Vec<u8> = (0..600_000u32).map(|n| (n & 0xff) as u8).collect();
     let ino = make_and_write(&engine, "punch.bin", &bytes).await;
@@ -376,7 +391,7 @@ async fn fallocate_punch_hole_refreshes_the_stored_digest() {
     engine.verify_file_digest(ino).await.unwrap();
 }
 
-// BF-04.11: a PUNCH_HOLE range that starts inside a chunk must zero ONLY the
+// a PUNCH_HOLE range that starts inside a chunk must zero ONLY the
 // intersection and preserve the bytes beyond the range (the old drop/shorten
 // path erased the chunk tail).
 #[tokio::test]
@@ -404,7 +419,7 @@ async fn punch_inside_a_chunk_preserves_the_tail_beyond_it() {
     );
 }
 
-// BF-04.7: concurrent writers and size mutations must leave a state whose
+// concurrent writers and size mutations must leave a state whose
 // stored digest verifies (the flush + mutation now share one per-inode lock).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_write_and_truncate_leave_a_verifiable_state() {
@@ -446,7 +461,7 @@ async fn concurrent_write_and_truncate_leave_a_verifiable_state() {
     }
 }
 
-// BF-04.11: a punch spanning a chunk boundary must zero exactly the requested
+// a punch spanning a chunk boundary must zero exactly the requested
 // range and keep both sides intact (prefix of the first row, tail of the last).
 #[tokio::test]
 async fn punch_across_chunk_boundaries_preserves_both_sides() {

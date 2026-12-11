@@ -1,6 +1,6 @@
-// P1 #16 (refcounted open/release) + P2 #19 (read_file_all pending overlay).
+// + .
 //
-// P1 #16: fh is always 0, so two `open()`s on one inode share a single handle.
+// fh is always 0, so two `open()`s on one inode share a single handle.
 // The old code dropped the shared `write_buffers` state on the *first*
 // `release()`, letting a second still-open writer write into a freshly-recreated
 // state (digest-chain loss +, under cloud-storage, a cleared write lock while
@@ -8,7 +8,7 @@
 // the buffer/resident state for the second handle and that the second release
 // (last handle) flushes it.
 //
-// P2 #19: `read_file_all` reads a point-in-time DB snapshot and never sees bytes
+// `read_file_all` reads a point-in-time DB snapshot and never sees bytes
 // still resident in the pending write buffer. This overlays them, matching the
 // FUSE `read()` path.
 
@@ -26,10 +26,26 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
     let temp_dir = tempfile::tempdir().unwrap();
     let pub_path = temp_dir.path().join("pub.pem");
     let priv_path = temp_dir.path().join("priv.pem");
-    use age::secrecy::ExposeSecret;
-    let identity = age::x25519::Identity::generate();
-    let priv_key_val = identity.to_string().expose_secret().to_string();
-    let pub_key_str = identity.to_public().to_string();
+
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     std::fs::write(&pub_path, pub_key_str).unwrap();
     std::fs::write(&priv_path, priv_key_val).unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -94,10 +110,10 @@ fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect()
 }
 
-// P1 #16: the first release() must keep the buffer/resident state alive for the
+// the first release() must keep the buffer/resident state alive for the
 // still-open second handle (fh==0 means both handles share one slot).
 #[tokio::test]
-async fn p1_16_first_release_keeps_buffer_for_second_handle() {
+async fn refcount_first_release_keeps_buffer_for_second_handle() {
     let (engine, _dir) = setup_engine().await;
     let req = Request::default();
 
@@ -169,10 +185,10 @@ async fn p1_16_first_release_keeps_buffer_for_second_handle() {
     assert_eq!(bytes, 0, "global write-buffer byte counter must return to 0");
 }
 
-// P2 #19: read_file_all must overlay bytes that are still resident in the write
+// read_file_all must overlay bytes that are still resident in the write
 // buffer but not yet flushed to the DB (before the fix it returned Some([])).
 #[tokio::test]
-async fn p2_19_read_file_all_overlays_pending() {
+async fn overlay_read_read_file_all_overlays_pending() {
     let (engine, _dir) = setup_engine().await;
     let req = Request::default();
 
@@ -211,7 +227,7 @@ async fn p2_19_read_file_all_overlays_pending() {
     assert_eq!(after, Some(data), "content must be unchanged after fsync");
 }
 
-// Audit follow-up (P1 #16): the write-open count must decrement ONLY when a
+// Audit follow-up (): the write-open count must decrement ONLY when a
 // write handle is released. Releasing a read-only handle while a writer is
 // still open used to zero the count, so the live writer lost the cloud
 // write-lock — the exact invariant the refcount exists to protect.

@@ -6,7 +6,6 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use age::secrecy::ExposeSecret;
 use cairn_core::types::*;
 use cairn_core::{BackupStats, CairnEngine};
 use cairn_index::Db;
@@ -19,9 +18,25 @@ async fn setup_engine() -> (CairnEngine, TempDir, opendal::Operator) {
     let temp_dir = tempfile::tempdir().unwrap();
     let pub_path = temp_dir.path().join("pub.pem");
     let priv_path = temp_dir.path().join("priv.pem");
-    let identity = age::x25519::Identity::generate();
-    let priv_key_val = identity.to_string().expose_secret().to_string();
-    let pub_key_str = identity.to_public().to_string();
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     std::fs::write(&pub_path, pub_key_str).unwrap();
     std::fs::write(&priv_path, priv_key_val).unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -104,7 +119,7 @@ async fn make_and_write(engine: &CairnEngine, name: &str, payload: &[u8]) -> u64
 }
 
 #[tokio::test]
-async fn b04_index_sync_and_restore_roundtrip() {
+async fn index_sync_and_restore_roundtrip() {
     let (engine, _dir, op) = setup_engine().await;
     let req = Request::default();
     let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| (i * 31) as u8).collect();
@@ -168,7 +183,7 @@ async fn b04_index_sync_and_restore_roundtrip() {
 }
 
 #[tokio::test]
-async fn b04_corrupt_data_chunk_is_rejected_on_read() {
+async fn index_corrupt_data_chunk_is_rejected_on_read() {
     let (mut engine, _dir, op) = setup_engine().await;
     let payload = vec![0x55u8; 1024 * 1024];
     let ino = make_and_write(&engine, "f.bin", &payload).await;
@@ -207,7 +222,7 @@ async fn b04_corrupt_data_chunk_is_rejected_on_read() {
 }
 
 #[tokio::test]
-async fn b04_corrupt_manifest_is_rejected_on_restore() {
+async fn index_corrupt_manifest_is_rejected_on_restore() {
     let (engine, _dir, op) = setup_engine().await;
     engine.sync_index_to_cloud().await.unwrap();
     op.write("meta/archive.db.enc", b"not a sealed manifest".to_vec())
@@ -228,7 +243,7 @@ async fn b04_corrupt_manifest_is_rejected_on_restore() {
     assert!(res.is_err(), "corrupt manifest must fail the restore");
 }
 
-// ── P1 #13 (fleet review 2026-11-29): restore must pick the NEWEST revision
+// ── restore must pick the NEWEST revision
 // across backends, not the first that decrypts; disagreement at the same
 // revision is fatal.
 

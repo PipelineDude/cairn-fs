@@ -1,4 +1,4 @@
-// P2 #29 (J2): equivalence guard for the get_orphaned_chunks single-SQL rewrite.
+// equivalence guard for the get_orphaned_chunks single-SQL rewrite.
 //
 // Mandatory equivalence protocol: this pins the EXACT output set of the CURRENT
 // implementation across every axis the function decides on. Run against the OLD
@@ -99,12 +99,12 @@ fn build_fixture(db: &Db, blob_path: &std::path::Path) {
 #[test]
 fn p2_29_orphan_equiv_pins_current_behavior() {
     let tmp = tempfile::tempdir().unwrap();
-    let db = Db::new(tmp.path().join("p2_29.db").to_str().unwrap(), None).unwrap();
+    let db = Db::new(tmp.path().join("orphan_equiv.db").to_str().unwrap(), None).unwrap();
     let blob_path = tmp.path().join("p2_29_snap_src.db");
     build_fixture(&db, &blob_path);
     let got: std::collections::BTreeSet<String> =
         db.get_orphaned_chunks(24).unwrap().into_iter().collect();
-    println!("P2 #29 pinned orphan set: {:?}", got);
+    println!("pinned orphan set: {:?}", got);
     let expected: std::collections::BTreeSet<String> =
         ["orp_old".to_string(), "snap_pin".to_string()].into_iter().collect();
     assert_eq!(got, expected, "get_orphaned_chunks semantics changed");

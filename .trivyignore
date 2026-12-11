@@ -1,4 +1,4 @@
-# Accepted-known findings baseline (F-9 scanner gate).
+# Accepted-known findings baseline (scanner gate).
 # Anything NOT listed here fails tests/e2e_smoke.sh loudly.
 
 # Dockerfile runs as root: the image is `scratch`-based with a single static

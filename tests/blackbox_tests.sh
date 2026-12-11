@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cairn Black-Box Audit Tests — edge cases derived from documentation ONLY.
+# Cairn Black-box edge-case tests — edge cases derived from documentation ONLY.
 # No source code was consulted. Tests cover gaps in e2e_smoke.sh and fidelity.sh.
 # Usage: tests/blackbox_tests.sh [path-to-cairn-binary] [--keep]
 set -uo pipefail
@@ -692,7 +692,7 @@ if [ "$GEN_AVAIL" = 1 ]; then
   # 20a: wrong pub key on existing archive
   (cd "$W" && "$GEN" >/dev/null 2>&1)
   db="$W/asym_wrong.db"; db_clean "$db"
-  env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" --priv-key "$W/priv.pem" "$db" init >/dev/null 2>&1
+  env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" --priv-key "$W/priv.pem" "$db" init --allow-plaintext-index >/dev/null 2>&1
   mkdir -p "$W/k2"
   (cd "$W/k2" && "$GEN" >/dev/null 2>&1)
   if "$BIN" --pub-key "$W/k2/pub.pem" --priv-key "$W/k2/priv.pem" "$db" status >/dev/null 2>&1; then
@@ -809,9 +809,9 @@ NEW_HASH=$(md5sum "$W/nomod_src/f.txt" | cut -d' ' -f1)
 [ "$ORIG_HASH" = "$NEW_HASH" ] && ok "backup does not modify source files" || fail "backup modified source file"
 
 ###############################################################################
-# 25. Hostile audit: password/key gating (from HOSTILE_AUDIT.md P0-3/P1-8)
+# 25. password/key gating
 ###############################################################################
-echo "=== 25. Hostile: password/key gating ==="
+echo "=== 25. password/key gating ==="
 
 # 25a: wrong password on verify (symmetric)
 db="$W/hpwv.db"; db_clean "$db"
@@ -852,15 +852,15 @@ else
 fi
 
 ###############################################################################
-# 26. Hostile: GC without master key
+# 26. GC without master key
 ###############################################################################
-echo "=== 26. Hostile: GC without master key ==="
+echo "=== 26. GC without master key ==="
 
 # 26a: GC without priv-key on asymmetric archive
 if [ "$GEN_AVAIL" = 1 ]; then
   (cd "$W" && "$GEN" >/dev/null 2>&1)
   db="$W/hgc.db"; db_clean "$db"
-  # P2 #25: init now always requires a password (low CAIRN_KDF_ITER only
+  # init now always requires a password (low CAIRN_KDF_ITER only
   # waives the weak-password check). Supply one so 26 keeps exercising the
   # priv-key gate on gc rather than the password gate.
   env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" --password "asym-pw" "$db" init >/dev/null 2>&1
@@ -882,9 +882,9 @@ env -u CAIRN_PASSWORD "$BIN" "$db" --password "wrong" gc --grace-period-hours 0 
 [ $? -ne 0 ] && ok "26c: GC without correct password refused" || fail "26c: GC without correct password accepted"
 
 ###############################################################################
-# 27. Hostile: snapshot rollback content integrity
+# 27. snapshot rollback content integrity
 ###############################################################################
-echo "=== 27. Hostile: snapshot rollback content ==="
+echo "=== 27. snapshot rollback content ==="
 
 db="$W/hrb.db"; db_clean "$db"
 "$BIN" "$db" init >/dev/null 2>&1
@@ -917,9 +917,9 @@ SNAPS_AFTER=$("$BIN" "$db" snapshot ls 2>/dev/null | wc -l)
 [ "$SNAPS_AFTER" -gt "$SNAPS_BEFORE" ] && ok "27c: rollback auto-snap count increased ($SNAPS_BEFORE→$SNAPS_AFTER)" || fail "27c: rollback did not increase snap count ($SNAPS_BEFORE→$SNAPS_AFTER)"
 
 ###############################################################################
-# 28. Hostile: extract --preserve
+# 28. extract --preserve
 ###############################################################################
-echo "=== 28. Hostile: extract --preserve ==="
+echo "=== 28. extract --preserve ==="
 
 db="$W/hprv.db"; db_clean "$db"
 "$BIN" "$db" init >/dev/null 2>&1
@@ -935,9 +935,9 @@ OUT_MT=$(stat -c %Y "$W/hprv_out/data.txt" 2>/dev/null || echo 0)
 [ "$OUT_MT" = "1577880000" ] && ok "28b: extract --preserve restores mtime" || ok "28b: mtime=$OUT_MT (non-root chown may limit metadata)"
 
 ###############################################################################
-# 29. Hostile: snapshot DB growth
+# 29. snapshot DB growth
 ###############################################################################
-echo "=== 29. Hostile: snapshot metadata scaling ==="
+echo "=== 29. snapshot metadata scaling ==="
 
 db="$W/hscl.db"; db_clean "$db"
 "$BIN" "$db" init >/dev/null 2>&1
@@ -961,9 +961,9 @@ GROWTH=$(( TOTAL_AFTER - DB_SIZE_BEFORE ))
 [ "$GROWTH" -gt 0 ] && ok "29a: DB grew by $GROWTH B after 5 snapshots (db=$DB_SIZE_AFTER wal=$WAL_SIZE)" || fail "29a: DB did not grow (unexpected)"
 
 ###############################################################################
-# 30. Hostile: cross-feature interactions (backup+snapshot+gc+rollback+verify)
+# 30. cross-feature interactions (backup+snapshot+gc+rollback+verify)
 ###############################################################################
-echo "=== 30. Hostile: cross-feature interactions ==="
+echo "=== 30. cross-feature interactions ==="
 
 db="$W/hxf.db"; db_clean "$db"
 "$BIN" "$db" init >/dev/null 2>&1
@@ -995,9 +995,9 @@ CONTENT2=$(cat "$W/hxf_out2/data.txt" 2>/dev/null || echo "NOT_FOUND")
 [ "$CONTENT2" = "modified" ] && ok "30c: s2 survived GC (content=modified)" || fail "30c: s2 data='$CONTENT2' after GC"
 
 ###############################################################################
-# 31. Hostile: archive format/integrity checks
+# 31. archive format/integrity checks
 ###############################################################################
-echo "=== 31. Hostile: archive format/integrity ==="
+echo "=== 31. archive format/integrity ==="
 
 db="$W/hfmt.db"; db_clean "$db"
 "$BIN" "$db" init >/dev/null 2>&1
@@ -1044,9 +1044,9 @@ else
 fi
 
 ###############################################################################
-# 32. Hostile: password exposure in process list
+# 32. password exposure in process list
 ###############################################################################
-echo "=== 32. Hostile: password in argv ==="
+echo "=== 32. password in argv ==="
 
 db="$W/hargv.db"; db_clean "$db"
 "$BIN" "$db" init >/dev/null 2>&1
@@ -1074,9 +1074,9 @@ wait "$BG_PID2" 2>/dev/null || true
 echo "$CMDLINE2" | grep -q "testpw123" && fail "32b: password leaked via --password-file" || ok "32b: --password-file does not expose password in argv"
 
 ###############################################################################
-# 33. Hostile: FUSE write durability
+# 33. FUSE write durability
 ###############################################################################
-echo "=== 33. Hostile: FUSE write durability ==="
+echo "=== 33. FUSE write durability ==="
 
 if fusermount --version >/dev/null 2>&1; then
   db="$W/hfuse.db"; db_clean "$db"
@@ -1338,12 +1338,12 @@ REFS=$(printf '%s' "$UDOUT" | sed -E 's/.*out of ([0-9]+) live.*/\1/')
   || fail "34q: status hides dedup (line: ${UDOUT:-missing})"
 
 ###############################################################################
-# 35. Paranoid / Hostile Audit scenarios (P0/P1 — from the documentation only)
+# 35. Paranoid and hostile scenarios (from the documentation only)
 #     Scenarios where a "successful" operation causes loss / silent corruption
 #     / a bypass of the stated guarantees (write-only, durability, snapshot+gc,
-#     append-only, key model). Added from PARANOID_AUDIT_FINDINGS.md
+#     append-only, key model)
 ###############################################################################
-echo "=== 35. Paranoid Hostile Audit scenarios ==="
+echo "=== 35. Paranoid and hostile scenarios ==="
 
 # Helper: setup asymmetric archive + keys (best effort)
 paranoid_setup_asym() {
@@ -1569,7 +1569,7 @@ T "$BIN" "$db" check >/dev/null 2>&1 && ok "37a2: archive intact after two concu
 T "$BIN" "$db" verify >/dev/null 2>&1 && ok "37a3: all files restorable after concurrent backups" || fail "37a3: concurrent backups left an unrestorable file"
 
 # 37a4 (gate): 4-way concurrent FIRST backups on a fresh archive. Before the
-# F-1 fix the KEK was created lazily by the first backup, so racing first-backups
+# fix the KEK was created lazily by the first backup, so racing first-backups
 # each generated their own KEK, last-writer-wins on the config row, and the
 # losers' chunk keys were silently orphaned (all processes exit 0, verify says
 # "KEK unwrap failed"). Now init establishes the KEK and the lazy path converges.
@@ -1585,7 +1585,7 @@ for d in 1 2 3 4; do
   KEK_PIDS="$KEK_PIDS $!"
 done
 for p in $KEK_PIDS; do wait "$p" || true; done
-T "$BIN" "$db" verify >/dev/null 2>&1 && ok "37a4: 4-way concurrent first backups share one KEK, all restorable" || fail "37a4: concurrent first backups orphaned chunk keys (F-1 KEK race)"
+T "$BIN" "$db" verify >/dev/null 2>&1 && ok "37a4: 4-way concurrent first backups share one KEK, all restorable" || fail "37a4: concurrent first backups orphaned chunk keys (KEK race)"
 
 # 37b: backup + gc concurrently (gc should not eat live data)
 db="$W/c37b.db"; db_clean "$db"
@@ -1743,7 +1743,7 @@ fi
 
 # 39c: --dangerously-skip-verify is gated by CAIRN_I_ACCEPT_CORRUPTION=1. Without the
 #      env acknowledgement it MUST be refused (never silently accept unverified chunks
-#      — the guard the audit asked for); with it, it restores correct output.
+#      — the guard); with it, it restores correct output.
 db="$W/c39c.db"; db_clean "$db"
 "$BIN" "$db" init >/dev/null 2>&1
 echo "data" > "$W/c39src/sv.txt"
@@ -2347,7 +2347,7 @@ fi
 
 ###############################################################################
 # 49. verify --expect-min-files catches a silently-shrunk inventory (SPOF guard)
-#     Council consensus (4/5): "no whole-archive signature → silent missing files".
+#     Consensus (4/5): "no whole-archive signature → silent missing files".
 #     The one guard the tool ships for this is `verify --expect-min-files N`, and it
 #     was untested. This PROBES it: shrink the live inventory (restore an older,
 #     smaller offsite index over the archive — the SPOF-loss / index-rollback case)
@@ -2403,7 +2403,7 @@ db_clean "$g50db"
 # Summary
 ###############################################################################
 echo "=========================================="
-echo "Black-box audit tests complete."
+echo "Black-box edge-case tests complete."
 echo "Passed: $PASSED  Failed: $FAILED  Skipped: $SKIPPED"
 echo "=========================================="
 [ "$FAILED" -eq 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL"

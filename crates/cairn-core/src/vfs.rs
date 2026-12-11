@@ -273,7 +273,7 @@ impl Vfs {
     /// Resolve a path to an inode. Returns `None` if not found.
     /// Follows symlinks encountered during path traversal (POSIX semantics).
     pub async fn resolve_path(&self, path: &str) -> anyhow::Result<Option<u64>> {
-        // BF-P0 (fleet review 2026-11-29): component-at-a-time resolution with
+        // BF-P0: component-at-a-time resolution with
         // symlink following, modelled on the kernel link_path_walk: a symlink
         // component is replaced IN PLACE by its target components and the walk
         // continues in the PARENT directory. The previous string-rewrite loop

@@ -131,7 +131,7 @@ pub fn snapshot_root(entries: &[SnapshotEntry]) -> anyhow::Result<[u8; 32]> {
     Ok(merkle_root_consistent(&leaves))
 }
 
-/// H15: a Merkle inclusion proof for one leaf of a `snapshot_root` tree.
+/// a Merkle inclusion proof for one leaf of a `snapshot_root` tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InclusionProof {
     pub index: usize,
@@ -141,7 +141,7 @@ pub struct InclusionProof {
 
 pub fn merkle_root_consistent(leaves: &[[u8; 32]]) -> [u8; 32] {
     if leaves.is_empty() {
-        // P2 #24: empty input panicked; a zero root is the "no leaves"
+        // empty input panicked; a zero root is the "no leaves"
         // sentinel and callers already treat root mismatch as false.
         return [0u8; 32];
     }
@@ -160,7 +160,7 @@ pub fn merkle_root_consistent(leaves: &[[u8; 32]]) -> [u8; 32] {
     level[0]
 }
 
-/// H15: build the proof for `leaf_index` in the same pairing scheme as
+/// build the proof for `leaf_index` in the same pairing scheme as
 /// `snapshot_root` (odd round duplicates the last leaf/node).  The proof
 /// binds name+kind+metadata+content via the leaf hash `snapshot_entry_hash`.
 pub fn merkle_proof_for(sorted_leaves: &[[u8; 32]], leaf_index: usize) -> Option<InclusionProof> {
@@ -201,7 +201,7 @@ pub fn merkle_proof_for(sorted_leaves: &[[u8; 32]], leaf_index: usize) -> Option
     })
 }
 
-/// H15: verify that `leaf_hash` is included at `proof.index` under `value`.
+/// verify that `leaf_hash` is included at `proof.index` under `value`.
 /// Purely recomputes the path; it does NOT prove freshness of `value`.
 pub fn verify_merkle_inclusion(
     root: &[u8; 32],
@@ -224,7 +224,7 @@ pub fn verify_merkle_inclusion(
     &cur == root
 }
 
-/// H10: kind of change between two snapshot states for one path.
+/// kind of change between two snapshot states for one path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChangeKind {
     Added,
@@ -233,14 +233,14 @@ pub enum ChangeKind {
     MetadataChanged,
 }
 
-/// H10: one changed path in a snapshot diff.
+/// one changed path in a snapshot diff.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TreeChange {
     pub path: Vec<u8>,
     pub kind: ChangeKind,
 }
 
-/// H10: diff two snapshot entry sets (full paths, sorted by name) and classify
+/// diff two snapshot entry sets (full paths, sorted by name) and classify
 /// every change as content-only, metadata-only, added or removed.
 ///
 /// Equal names with equal content (files) or equal subtree digest (directories,
@@ -341,7 +341,7 @@ pub fn replica_matches(object_id: &str, bytes: &[u8]) -> bool {
 
 /// Reconstruct the LOGICAL file digest from ordered chunk spans (offset, bytes).
 ///
-/// Behaviour (H09):
+/// Behaviour ():
 /// - spans are processed sorted by offset; a later span must start exactly at
 ///   the previous end (duplicate/overlapping/out-of-placement spans are an
 ///   error — they would silently mask reorder/duplicate corruption);
@@ -565,7 +565,7 @@ fn merkle_inclusion_proofs_verify_only_for_the_actual_members() {
         );
     }
     // Authenticity ≠ freshness: the same proof is valid for ANY root that
-    // was computed from this leaf set — the doc's H15 warning.
+    // was computed from this leaf set — the doc's warning.
     let other_root = merkle_proof_for(&leaves, 1)
         .map(|p| {
             let mut cur = leaves[1];

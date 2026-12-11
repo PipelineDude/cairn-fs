@@ -526,7 +526,7 @@ fn index_backup_copy_is_owner_only() {
 }
 
 // ── Round 6 (2026-11-12): master-key gates, scrub false alarm / under-report, ──
-// ── inline H09, extract destination safety, unsafe dentry names              ──
+// ── inline , extract destination safety, unsafe dentry names              ──
 
 /// A chunked archive (inline storage disabled) so backups produce real chunk
 /// objects — needed for scrub coverage.
@@ -626,7 +626,7 @@ fn scrub_fails_loudly_on_dangling_chunk_reference() {
     let (ino, size) = d.list_regular_files().unwrap()[0];
     // Replace the whole chunk list with a single bogus reference. This now
     // goes through replace_file_chunks, which VALIDATES every object_id
-    // against chunk_index (F-02 mirror guard) — a legitimate writer can no
+    // against chunk_index (mirror guard) — a legitimate writer can no
     // longer create a dangling ref, so simulate a tampered DB with a raw
     // insert (same shape as the gc regression suite's helper).
     d.pool
@@ -701,7 +701,7 @@ fn verify_catches_tampered_inline_file_digest() {
     write_priv(dir.path(), &key);
     succeeded(cli(dir.path(), &["--priv-key", "priv.pem", "verify"]));
 
-    // Zero the stored H09 digest of the inline file: verify used to return
+    // Zero the stored digest of the inline file: verify used to return
     // early for inline files and PASS.
     let d = db(dir.path());
     let (ino, _) = d.list_regular_files().unwrap()[0];

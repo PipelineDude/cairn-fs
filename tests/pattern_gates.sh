@@ -12,7 +12,7 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
 FAIL=0
 
-echo "== P-008: no debug_assert! in production code =="
+echo "== no debug_assert! in production code =="
 # `debug_assert!` compiles to nothing in --release, so a security/integrity invariant
 # guarded by it is silently unprotected in production. Match the MACRO call (with `!`),
 # not comment mentions of the word, and skip pure-comment lines.
@@ -26,7 +26,7 @@ else
   echo "  [ok] no debug_assert! in production code"
 fi
 
-echo "== P-006: format!-built SQL must carry a // SAFETY justification =="
+echo "== format!-built SQL must carry a // SAFETY justification =="
 # SQLite cannot bind identifiers as parameters, so table/pragma names must sometimes be
 # interpolated. Any such site must document WHY the interpolated value is safe.
 hits=$(grep -rnE 'format!.*(SELECT|INSERT|UPDATE|DELETE|[^_]WHERE)' crates/*/src/ src/ --include='*.rs' 2>/dev/null \

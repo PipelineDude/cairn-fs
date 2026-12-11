@@ -318,7 +318,7 @@ fn cli_asymmetric_read_requires_pub_and_priv() {
     assert!(status.success(), "extract with pub+priv should succeed");
 }
 
-// ── P1 #9: snapshot protect / tags require the master (private) key ────────────
+// ── snapshot protect / tags require the master (private) key ────────────
 //
 // A pub-key-only (write) host must not be able to `snapshot protect` (or tag) a
 // snapshot: doing so would later block prune/GC/rm on that snapshot for anyone
@@ -343,7 +343,7 @@ fn assert_master_key_rejected(status: &std::process::ExitStatus, stderr: &str, c
 }
 
 #[test]
-fn test_p1_9_snapshot_protect_tags_require_master_key() {
+fn test_snapshot_protect_tags_require_master_key() {
     let (tmp_archive, tmp_data) = (tmp_dir("cairnci"), tmp_dir("cairnci"));
     let db_path = tmp_archive.path().join("test.db");
     let data_dir = tmp_data.path();
@@ -408,7 +408,7 @@ fn test_p1_9_snapshot_protect_tags_require_master_key() {
         })
         .expect("snapshot ls should list an id");
 
-    // 1) pub-key-only host cannot protect the snapshot (the P1 #9 bug).
+    // 1) pub-key-only host cannot protect the snapshot (the bug).
     let (st, _o, se) = run_cairn(&[
         db_path.to_str().unwrap(),
         "snapshot", "protect", snap_id.to_string().as_str(),
@@ -479,12 +479,12 @@ fn test_p1_9_snapshot_protect_tags_require_master_key() {
     assert!(st.success(), "rm of an unprotected snapshot should succeed: stderr={}", se);
 }
 
-// ── P2 #31: coverage — concurrent backup/init flock, snapshot quota ──────────
+// ── coverage — concurrent backup/init flock, snapshot quota ──────────
 //
 // REGRESSION PINS of the behavior at this HEAD (not findings). Mechanisms:
 //
 // * Cross-process exclusion is the CLI-level `<archive>.lock` sidecar
-//   (src/main.rs, the "H21" block): flock on a stable `<archive>.lock` file,
+//   (src/main.rs, the "" block): flock on a stable `<archive>.lock` file,
 //   LOCK_EX|LOCK_NB for mutating verbs (init, backup, snapshot create/rm/
 //   rollback/prune, gc, push/pull, mount, daemon, raid), LOCK_SH|LOCK_NB for
 //   the rest. A loser bails with "Archive is in use by another cairn process
@@ -551,7 +551,7 @@ const KDF_FAST: [(&str, &str); 1] = [("CAIRN_KDF_ITER", "1000")];
 // by another cairn process". The first run is unaffected, and after it exits
 // the lock is released (a third backup succeeds).
 #[test]
-fn test_p2_31_concurrent_backup_flock_second_refused() {
+fn test_concurrent_backup_flock_second_refused() {
     let (tmp_archive, tmp_data) = (tmp_dir("cairnlock"), tmp_dir("cairnlock"));
     let db_path = tmp_archive.path().join("backup.db");
 
@@ -642,7 +642,7 @@ fn test_p2_31_concurrent_backup_flock_second_refused() {
 // first child here is deliberately killed mid-KDF: a huge CAIRN_KDF_ITER is
 // used to hold the lock long enough for the race to be deterministic.)
 #[test]
-fn test_p2_31_concurrent_init_second_refused_by_flock() {
+fn test_concurrent_init_second_refused_by_flock() {
     let tmp = tmp_dir("cairnlock");
     let db_path = tmp.path().join("fresh.db");
 
@@ -691,7 +691,7 @@ fn test_p2_31_concurrent_init_second_refused_by_flock() {
     let _ = first.wait();
 }
 
-// ── snapshot-quota semantics + prune vs. snapshot protect (ties to P1 #9) ────
+// ── snapshot-quota semantics + prune vs. snapshot protect (ties to ) ────
 //
 // Pinned FACTS (the task brief guessed "quota prunes at prune time" — the
 // actual semantics differ, and they are pinned as-is here):
@@ -705,11 +705,11 @@ fn test_p2_31_concurrent_init_second_refused_by_flock() {
 //   snapshots for the prune part).
 // * `snapshot prune --keep-daily 1` keeps the newest snapshot per UTC day and
 //   deletes the rest — EXCEPT protected ones: `snapshot protect` (master-key
-//   gated, P1 #9) makes `delete_snapshot` bail SNAPSHOT_PROTECTED, and prune
+//   gated, ) makes `delete_snapshot` bail SNAPSHOT_PROTECTED, and prune
 //   only logs a tracing::error and continues. Exit stays 0, the protected
 //   snapshot SURVIVES the prune.
 #[test]
-fn test_p2_31_snapshot_quota_gates_create_prune_keeps_protected() {
+fn test_snapshot_quota_gates_create_prune_keeps_protected() {
     let (tmp_archive, tmp_data) = (tmp_dir("cairnquota"), tmp_dir("cairnquota"));
     let db_path = tmp_archive.path().join("quota.db");
 
@@ -754,7 +754,7 @@ fn test_p2_31_snapshot_quota_gates_create_prune_keeps_protected() {
     );
     assert!(st.success(), "snapshot create #2 (quota=2): {se}");
 
-    // ...and creation past the quota FAILS. Pinned: error at create time,
+    // .and creation past the quota FAILS. Pinned: error at create time,
     // no silent auto-pruning of the older snapshots.
     let (st, _o, se) = run_cairn_env(
         &[db_s, "snapshot", "create", "s3", "--pub-key", pub_s, "--password", "test-passphrase-123"],
@@ -796,7 +796,7 @@ fn test_p2_31_snapshot_quota_gates_create_prune_keeps_protected() {
     let oldest = *ids.iter().min().unwrap();
     let newest = *ids.iter().max().unwrap();
 
-    // Protect the OLDEST snapshot with the master (private) key — the P1 #9
+    // Protect the OLDEST snapshot with the master (private) key — the 
     // capability. Without --priv-key this very command is refused.
     let (st, _o, se) = run_cairn_env(
         &[

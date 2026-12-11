@@ -1,11 +1,10 @@
-// H15: partial restore — restore ONE file from a snapshot, authenticated by
+// partial restore — restore ONE file from a snapshot, authenticated by
 // the trusted checkpoint (freshness) AND a Merkle inclusion chain (membership
 // in the snapshot root), with a read-back digest check before any write.
 use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use age::secrecy::ExposeSecret;
 use cairn_core::types::*;
 use cairn_core::{BackupStats, CairnEngine};
 use cairn_index::Db;
@@ -18,16 +17,32 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
     setup_engine_with(None, 256_000).await
 }
 
-/// BF-04.2: same engine, but with an encrypted DB and an explicit kdf_iter, so
+/// same engine, but with an encrypted DB and an explicit kdf_iter, so
 /// partial restore must carry the archive's cipher parameters into the
 /// extracted snapshot copy.
 async fn setup_engine_with(password: Option<&str>, kdf_iter: u32) -> (CairnEngine, TempDir) {
     let temp_dir = tempfile::tempdir().unwrap();
     let pub_path = temp_dir.path().join("pub.pem");
     let priv_path = temp_dir.path().join("priv.pem");
-    let identity = age::x25519::Identity::generate();
-    let priv_key_val = identity.to_string().expose_secret().to_string();
-    let pub_key_str = identity.to_public().to_string();
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     std::fs::write(&pub_path, pub_key_str).unwrap();
     std::fs::write(&priv_path, priv_key_val).unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -190,8 +205,8 @@ async fn partial_restore_is_fresh_included_and_digest_checked() {
     );
 }
 
-// BF-04.2: partial restore on an ENCRYPTED archive whose tuning carries a
-// non-default kdf_iter. After the BF-04.12 order fix (the kdf pragma must
+// partial restore on an ENCRYPTED archive whose tuning carries a
+// non-default kdf_iter. After the order fix (the kdf pragma must
 // follow keying) this is a true discriminator: the archive is really keyed
 // with 1 024 iterations, and the restore must carry the archive's parameters
 // into the extracted snapshot copy.
@@ -217,7 +232,7 @@ async fn partial_restore_works_with_a_non_default_kdf_iter() {
     assert_eq!(std::fs::read(&out).unwrap(), payload);
 }
 
-// BF-04.3: a hardlinked inode appears under several names (even two names in
+// a hardlinked inode appears under several names (even two names in
 // ONE directory). The inclusion proof must walk the requested dentry —
 // `get_parent_inode`/id-only child lookup used to select an arbitrary sibling
 // and fail a healthy file as "tampered".

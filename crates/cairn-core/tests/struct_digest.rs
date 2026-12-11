@@ -1,11 +1,10 @@
-//! P1 #10/#16 regressions (fleet review 2026-11-29): key-independent layout
+//! /#16 regressions: key-independent layout
 //! binding (struct digest) + explicit digest_status lifecycle.
 
 use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use age::secrecy::ExposeSecret;
 use cairn_core::types::*;
 use cairn_core::CairnEngine;
 use dashmap::DashMap;
@@ -17,9 +16,28 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
     let temp_dir = tempfile::tempdir().unwrap();
     let pub_path = temp_dir.path().join("pub.pem");
     let priv_path = temp_dir.path().join("priv.pem");
-    let identity = age::x25519::Identity::generate();
-    std::fs::write(&pub_path, identity.to_public().to_string()).unwrap();
-    std::fs::write(&priv_path, identity.to_string().expose_secret().to_string()).unwrap();
+
+        // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+        // legacy age-X25519 path was removed).
+        use ml_kem::{EncodedSizeUser, KemCore};
+        use rand::RngCore;
+        let mut hy_rng = rand::rngs::OsRng;
+        let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+        let mut hy_xs = [0u8; 32];
+        hy_rng.fill_bytes(&mut hy_xs);
+        let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+        let priv_key_val = format!(
+            "cairn-pq-v1\n{}\n{}\n",
+            hex::encode(hy_xs),
+            hex::encode(hy_dk.as_bytes().as_slice())
+        );
+        let pub_key_str = format!(
+            "cairn-pq-v1\n{}\n{}\n",
+            hex::encode(hy_xp),
+            hex::encode(hy_ek.as_bytes().as_slice())
+        );
+    std::fs::write(&pub_path, pub_key_str).unwrap();
+    std::fs::write(&priv_path, priv_key_val.to_string()).unwrap();
     let db_path = temp_dir.path().join("test.db");
     let db = Arc::new(cairn_index::Db::new(db_path.to_str().unwrap(), None).unwrap());
     let cache_dir = temp_dir.path().join("cache").to_string_lossy().to_string();
@@ -72,7 +90,7 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
     (engine, temp_dir)
 }
 
-/// All-zero payload: a deleted chunk row over zeros is INVISIBLE to the H09
+/// All-zero payload: a deleted chunk row over zeros is INVISIBLE to the 
 /// content digest (gaps re-hash as zeros) — exactly the audit #41 blind spot.
 async fn write_zeros(engine: &CairnEngine, name: &str, len: usize) -> u64 {
     let req = Request::default();
@@ -128,7 +146,7 @@ async fn zero_region_row_loss_without_content_digest_is_caught() {
 
 #[tokio::test]
 async fn pending_digest_files_reported_content_unbound() {
-    // P1 #16: an explicit pending state is REPORTED, never silently OK and
+    // an explicit pending state is REPORTED, never silently OK and
     // never compared against a stale digest.
     let (engine, _t) = setup_engine().await;
     let ino = write_zeros(&engine, "pubonly.bin", 3_000_000).await;
@@ -149,7 +167,7 @@ async fn legacy_blind_spot_then_repair_then_detection() {
         let conn = engine.db.pool.get().unwrap();
         // Emulate an archive written before bindings existed...
         conn.execute("UPDATE inodes SET struct_digest=NULL, file_digest=NULL, digest_status=0 WHERE id=?1", [ino]).unwrap();
-        // ...and already missing one row.
+        // .and already missing one row.
         conn.execute("DELETE FROM file_chunks WHERE inode=?1 AND offset=?2", [ino as i64, chunks[0].1 as i64]).unwrap();
     }
     let blind = engine.verify_all().await.unwrap();

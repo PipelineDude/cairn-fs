@@ -1,5 +1,5 @@
-//! P2 #25 CLI hardening — targeted E2E CLI tests (run the `cairn` binary without
-//! FUSE). See the `// P2 #25:` edits in `src/main.rs`. Covers:
+//! CLI hardening — targeted E2E CLI tests (run the `cairn` binary without
+//! FUSE). See the corresponding edits in `src/main.rs`. Covers:
 //!   (a) a low `CAIRN_KDF_ITER` no longer waives the password requirement.
 //!   (b) a second concurrent `gc`/`scrub` on one archive is refused loudly by
 //!       the EXCL `<archive>.lock` flock (scrub/shared-gc/destroy now hold it).
@@ -39,7 +39,7 @@ const KDF_FAST: [(&str, &str); 1] = [("CAIRN_KDF_ITER", "1000")];
 
 // ── (a) low CAIRN_KDF_ITER must NOT waive the password requirement ────────────
 #[test]
-fn test_p2_25_kdf_low_iter_still_requires_password() {
+fn test_kdf_low_iter_still_requires_password() {
     let tmp = tmp_dir("cairn-kdf");
     let db_path = tmp.path().join("kdf.db");
     let db_s = db_path.to_str().unwrap();
@@ -71,13 +71,13 @@ fn test_p2_25_kdf_low_iter_still_requires_password() {
 
 // ── (b) concurrent scrub on one archive: the second is refused ────────────────
 #[test]
-fn test_p2_25_concurrent_scrub_second_refused() {
+fn test_concurrent_scrub_second_refused() {
     lock_second_refused("cairn-scrub", "scrub.db", "scrub");
 }
 
 // ── (b) regression: gc already held the lock; keep pinning it ─────────────────
 #[test]
-fn test_p2_25_concurrent_gc_second_refused() {
+fn test_concurrent_gc_second_refused() {
     lock_second_refused("cairn-gc", "gc.db", "gc");
 }
 
@@ -163,7 +163,7 @@ fn lock_second_refused(archive_tag: &str, db_name: &str, cmd: &str) {
 // ── (c) mount --snapshot without --read-only must warn + force read-only ──────
 //      (also tears the mount down on SIGTERM — defect #1)
 #[test]
-fn test_p2_25_snapshot_mount_forces_read_only() {
+fn test_snapshot_mount_forces_read_only() {
     let (tmp_archive, tmp_data) = (tmp_dir("cairn-mnt"), tmp_dir("cairn-mnt"));
     let db_path = tmp_archive.path().join("mnt.db");
     let db_s = db_path.to_str().unwrap();
@@ -256,7 +256,7 @@ fn test_p2_25_snapshot_mount_forces_read_only() {
 
 // ── (10) --json stdout stays machine-readable (logs go to stderr) ─────────────
 #[test]
-fn test_p2_25_json_stdout_clean() {
+fn test_json_stdout_clean() {
     let tmp = tmp_dir("cairn-json");
     let db_path = tmp.path().join("json.db");
     let db_s = db_path.to_str().unwrap();
@@ -275,7 +275,7 @@ fn test_p2_25_json_stdout_clean() {
     // stderr carries the KDF warning ...
     assert!(se2.contains("CAIRN_KDF_ITER"), "KDF warning must be on stderr: {se2}");
 
-    // ... and stdout parses as ONE complete JSON value from the first to the
+    // . and stdout parses as ONE complete JSON value from the first to the
     // last line (not "the last {").
     let trimmed = out2.trim();
     assert!(!trimmed.is_empty(), "json stdout must not be empty");

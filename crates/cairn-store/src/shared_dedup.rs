@@ -153,7 +153,7 @@ pub fn put_shared_object(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // BF-P0 (fleet review 2026-11-29): write to a unique temp name, fsync, then
+    // BF-P0: write to a unique temp name, fsync, then
     // rename into place. The previous create_new+write in-place left a PARTIAL
     // file under the final object name when a crash interrupted the write —
     // every later put read it, failed the hash check and bailed, permanently
@@ -373,7 +373,7 @@ pub fn remove_shared_holder(
     }
 }
 
-// ── P1 #11: per-archive liveness heartbeat ───────────────────────────────
+// ── per-archive liveness heartbeat ───────────────────────────────
 // `holders/_hb/<holder_id>` — one tiny file per archive per domain, touched
 // when the archive OPENS and on every shared-gc run. Age-based stale reclaim
 // judges a holder by max(holder-file mtime, heartbeat mtime), so an archive
@@ -477,7 +477,7 @@ pub struct DomainGcReport {
     pub stale_holders_revived: u64,
     pub aborted_races: u64,
     pub quarantine_skipped: u64,
-    /// P2 #28: passes where a holder re-appeared between the initial listing
+    /// passes where a holder re-appeared between the initial listing
     /// and the final delete; the reclaim was deferred to the next pass.
     pub holders_raced: u64,
     pub legacy_records: u64,
@@ -609,7 +609,7 @@ pub fn reclaim_unheld_records(
                 remove_shared_holder(records_dir, namespace, &content_id, &hid)?;
             }
         }
-        // P2 #28: TOCTOU — a holder can bond between the listing above and
+        // TOCTOU — a holder can bond between the listing above and
         // this delete (an archive adopting this content right now). Re-probe;
         // if one appeared, leave the quarantine file in place: the next pass
         // sees the holder and takes the restore path instead.
@@ -649,7 +649,7 @@ pub fn reclaim_unheld_records(
             }
         };
         if let Some(age) = stale_age {
-            // P1 #11 (fleet review 2026-11-29): age-based reclaim is
+            // age-based reclaim is
             // two-phase and heartbeat-aware. A holder link is judged by the
             // FRESHER of its own mtime and the archive's
             // `holders/_hb/<hid>` heartbeat (touched on every open and every
@@ -795,7 +795,7 @@ fn decrypt_record_bytes(blob: &[u8], secret: &[u8]) -> anyhow::Result<SharedDedu
 }
 
 /// Look up the published record for `content_id` in a domain store
-/// (BF-04.10). `None` when this store has never seen the content. A corrupt
+/// (). `None` when this store has never seen the content. A corrupt
 /// record is a loud error, never a silent miss — same rule as the race path.
 /// The record body is encrypted at rest (SH-2): decrypting requires the
 /// domain secret.
@@ -1478,7 +1478,7 @@ mod tests {
         assert_eq!(rep.held, 1);
     }
 
-    // ── P1 #11 (fleet review 2026-11-29): heartbeat + two-phase stale ────
+    // ── heartbeat + two-phase stale ────
     fn backdate_file(path: &std::path::Path, days: u64) {
         // File::set_times is unstable; GNU touch gives us deterministic
         // mtimes without pulling a new dev-dependency offline.
@@ -1932,13 +1932,13 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    // ── P1 #12 (fleet review 2026-11-29): a transient read error on a
+    // ── a transient read error on a
     //    quarantined record must be INCONCLUSIVE. Before the fix the
     //    `unwrap_or_default()` turned an EIO/permission race into an empty
     //    record, which dropped every holder and deleted the quarantine —
     //    orphaning the domain object forever.
     #[tokio::test]
-    // P2 #28 invariant: a quarantined record with an ACTIVE holder and a live
+    // invariant: a quarantined record with an ACTIVE holder and a live
     // object is never reclaimed — the guard chain (initial listing + the
     // re-probe right before the delete) must restore the record instead. The
     // true race (holder bonding mid-pass) is not injectable single-threaded;
@@ -1973,7 +1973,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn p1_12_transient_quarantine_read_skipped() {
+    async fn transient_quarantine_transient_quarantine_read_skipped() {
         // A 0o000 read only fails for a non-root process; under root the
         // permission bits are bypassed and the simulation is meaningless.
         // `id -u` avoids pulling libc into dev-deps just for geteuid().

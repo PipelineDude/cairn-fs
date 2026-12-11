@@ -35,7 +35,7 @@ Current production writers use randomized sealing, not the legacy fixed-nonce co
 still exposes equality through the index and object reuse: a host with the index password also holds the dedup
 secret and can test candidate chunks. `init --disable-dedup` removes that equality lookup.
 
-Independently of deduplication, the index stores a per-file H09 digest: an unkeyed, domain-separated BLAKE3 of
+Independently of deduplication, the index stores a per-file digest: an unkeyed, domain-separated BLAKE3 of
 the logical file content plus its size. Anyone who can read the index (the password holder, or anyone at all
 with `--allow-plaintext-index`) can test a candidate whole file against that digest. This is a confirmation
 oracle, not decryption: it does not reveal content, but it can prove that a known file is present even when
@@ -109,7 +109,7 @@ reconfigure the affected backend with `raid remove` / `raid add` using the origi
   `trusted.*` xattrs are never restored, even with `--preserve`.
 - **`extract_matching`** refuses to traverse a pre-existing symlink in the destination, closing the
   path-traversal that `extract_all` already guarded against.
-- **`verify` and `extract`** now also check the stored H09 whole-file digest when present, catching
+- **`verify` and `extract`** now also check the stored whole-file digest when present, catching
   under-coverage, chunk splicing and tampering that per-chunk AEAD alone would miss. Legitimate
   sparse files (no chunks, no digest) are no longer flagged as unrestorable.
 - **`--hide-names`**: a transplanted `name_enc` is detected (`name_lookup_key` mismatch) and the
@@ -127,7 +127,7 @@ reconfigure the affected backend with `raid remove` / `raid add` using the origi
 ## Known boundaries (by design, not bugs)
 
 - **Self-consistent index tampering.** An attacker who controls the index writer (master key) can
-  repoint a file's chunks, size and H09 digest to another file's content and `verify` will pass,
+  repoint a file's chunks, size and digest to another file's content and `verify` will pass,
   because there is no independent anchor: the index is the authority. Without a `--trusted-checkpoint`,
   such tampering is indistinguishable from a legitimate rewrite. This is the same trust boundary as
   the writer itself; a future `--trusted-checkpoint` re-anchoring closes it. Verified empirically

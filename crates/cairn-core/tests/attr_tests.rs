@@ -15,10 +15,26 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
     let temp_dir = tempfile::tempdir().unwrap();
     let pub_path = temp_dir.path().join("pub.pem");
     let priv_path = temp_dir.path().join("priv.pem");
-    use age::secrecy::ExposeSecret;
-    let identity = age::x25519::Identity::generate();
-    let priv_key_val = identity.to_string().expose_secret().to_string();
-    let pub_key_str = identity.to_public().to_string();
+
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     std::fs::write(&pub_path, pub_key_str).unwrap();
     std::fs::write(&priv_path, priv_key_val).unwrap();
     // file-backed DB (like production) — a pooled `:memory:` SQLite DB is
@@ -680,10 +696,28 @@ fn test_short_dedup_secret_returns_error() {
     let dir = tempfile::tempdir().unwrap();
     let pub_path = dir.path().join("pub.pem");
     let priv_path = dir.path().join("priv.pem");
-    use age::secrecy::ExposeSecret;
-    let id = age::x25519::Identity::generate();
-    std::fs::write(&pub_path, id.to_public().to_string()).unwrap();
-    std::fs::write(&priv_path, id.to_string().expose_secret()).unwrap();
+
+        // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+        // legacy age-X25519 path was removed).
+        use ml_kem::{EncodedSizeUser, KemCore};
+        use rand::RngCore;
+        let mut hy_rng = rand::rngs::OsRng;
+        let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+        let mut hy_xs = [0u8; 32];
+        hy_rng.fill_bytes(&mut hy_xs);
+        let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+        let priv_key_val = format!(
+            "cairn-pq-v1\n{}\n{}\n",
+            hex::encode(hy_xs),
+            hex::encode(hy_dk.as_bytes().as_slice())
+        );
+        let pub_key_str = format!(
+            "cairn-pq-v1\n{}\n{}\n",
+            hex::encode(hy_xp),
+            hex::encode(hy_ek.as_bytes().as_slice())
+        );
+    std::fs::write(&pub_path, pub_key_str).unwrap();
+    std::fs::write(&priv_path, priv_key_val).unwrap();
     // 9-byte dedup_secret — should return Err, not panic.
     let result = CryptoCtx::new(
         pub_path.to_str().unwrap(),

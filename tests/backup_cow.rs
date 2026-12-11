@@ -1,4 +1,4 @@
-//! P0#2 regression (fleet review 2026-11-29): backup must never destroy the
+//! regression: backup must never destroy the
 //! previous version before the new one is durable (COW staging + atomic swap).
 //!
 //! `source_emptied_midbackup_preserves_previous_version` reproduces the exact
@@ -110,7 +110,7 @@ fn rebackup_failure_preserves_previous_version() {
         "staged garbage leaked into extract: {names:?}");
 }
 
-/// The actual P0#2 defect: failure AFTER the previous version was already
+/// The actual defect: failure AFTER the previous version was already
 /// destroyed. Uses the double-gated test-only injection
 /// (CAIRN_TEST_WRITE_FAIL_AFTER + CAIRN_I_ACCEPT_CORRUPTION=1) to fail the
 /// write loop deterministically mid-file. Pre-fix, `truncate_inode(0)` ran

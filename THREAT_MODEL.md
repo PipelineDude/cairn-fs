@@ -50,7 +50,7 @@ untrusted backup hosts; symmetric mode is for a trusted machine backing up to un
 
 ## Recent hardening (2026-11)
 
-- `verify`/`extract` now also check the stored H09 whole-file digest when present, catching
+- `verify`/`extract` now also check the stored whole-file digest when present, catching
   under-coverage, chunk splicing and tampering that per-chunk AEAD alone would miss. Legitimate
   sparse files (no chunks, no digest) are no longer flagged as unrestorable.
 - `--allow-other` is gated on `user_allow_other` in `/etc/fuse.conf`; without it the mount refuses.
@@ -81,7 +81,7 @@ untrusted backup hosts; symmetric mode is for a trusted machine backing up to un
 - **Dedup confirmation attacks.** An attacker who obtains the archive's dedup secret (it lives in the
   SQLCipher config, so this requires the index password) and a candidate file can test whether that file is present
   (its chunk hashes will match). Create the archive with `init --disable-dedup` to remove that lookup. Separately,
-  the stored per-file H09 digest is an unkeyed BLAKE3 of the whole logical file, so an index reader can still test
+  the stored per-file digest is an unkeyed BLAKE3 of the whole logical file, so an index reader can still test
   candidate whole files against it even with `--disable-dedup`. File metadata and compressed/padded sizes can also
   reveal information; disabling deduplication does not hide those channels.
 - **Secrets on the command line.** `--password` passed in argv is visible in `ps`. Prefer `--password-file` or

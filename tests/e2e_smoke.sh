@@ -77,7 +77,7 @@ echo "== security tooling pre-flight (locally installable only) =="
 # - gitleaks:    https://github.com/gitleaks/gitleaks#installing (brew/apt/binary)
 # - osv-scanner: https://github.com/google/osv-scanner#installation (binary)
 # Run as part of audit prep to catch deps, secrets, misconfigs early.
-# Based on existing process in QUALITY_AUDIT.md and deny.toml.
+# Based on existing process in the release checklist and deny.toml.
 
 # cargo-deny (advisories, licenses, duplicates, bans) - uses deny.toml
 if command -v cargo-deny >/dev/null 2>&1; then
@@ -168,7 +168,7 @@ else
   echo "  [skip] osv-scanner not installed (binary from https://github.com/google/osv-scanner/releases)"
 fi
 
-echo "  [note] install the above locally for full pre-audit security scan coverage (see QUALITY_AUDIT.md)"
+echo "  [note] install the above locally for full pre-audit security scan coverage"
 
 echo "== symmetric (password-only) archive =="
 "$BIN" sym.db init >/dev/null
@@ -182,21 +182,21 @@ for i in $(seq -w 1 150); do echo "f$i" > "mnt/many/file_$i.txt"; done
 sync
 
 echo "== statfs + create over a live mount =="
-# `df` issues statfs(2). Before T-006 the fuse3 default returned ENOSYS and
+# `df` issues statfs(2). Before the fuse3 default returned ENOSYS and
 # the kernel substituted an all-zero statfs, so `df` reported 0 blocks. A NON-zero
 # total proves our statfs handler actually ran (logical bytes -> f_blocks).
 t006_total=$(df -P mnt 2>/dev/null | awk 'NR==2{print $2}')
 case "$t006_total" in
-  ''|*[!0-9]*) fail "T-006 statfs: df total not numeric ('$t006_total')" ;;
-  0)           fail "T-006 statfs: df reports 0 blocks (statfs still ENOSYS?)" ;;
-  *)           say "T-006 statfs: df on mount reports ${t006_total} 1K-blocks (handler live)" ;;
+  ''|*[!0-9]*) fail "statfs: df total not numeric ('$t006_total')" ;;
+  0)           fail "statfs: df reports 0 blocks (statfs still ENOSYS?)" ;;
+  *)           say "statfs: df on mount reports ${t006_total} 1K-blocks (handler live)" ;;
 esac
 # writing a brand-new path issues open(O_CREAT) -> FUSE `create` (atomic
 # mknod+open). Read the bytes straight back to prove the created fh is usable.
 echo "created via O_CREAT" > mnt/created_t030.txt
 [ "$(cat mnt/created_t030.txt 2>/dev/null)" = "created via O_CREAT" ] \
-    && say "T-030 create: O_CREAT file created + read back exact" \
-    || fail "T-030 create: O_CREAT file wrong/missing content"
+    && say "create: O_CREAT file created + read back exact" \
+    || fail "create: O_CREAT file wrong/missing content"
 
 CNT=$(ls -1 mnt/many | wc -l); UNIQ=$(ls -1 mnt/many | sort -u | wc -l)
 [ "$CNT" = 150 ] && [ "$UNIQ" = 150 ] && say "ls: 150 entries, no duplicates" \
@@ -206,6 +206,36 @@ umnt || die "unmount"
 
 mnt sym.db || die "remount"
 cmp -s ref.bin mnt/sub/deep/big.bin && say "remount durability" || fail "data lost across remount"
+
+echo "== reserved internal staging prefix =="
+touch mnt/.cairn-staged-evil 2>/dev/null && fail "create with reserved prefix accepted" \
+    || say "create with reserved prefix refused"
+mkdir mnt/.cairn-staged-dir 2>/dev/null && fail "mkdir with reserved prefix accepted" \
+    || say "mkdir with reserved prefix refused"
+ln -s target mnt/.cairn-staged-link 2>/dev/null && fail "symlink with reserved prefix accepted" \
+    || say "symlink with reserved prefix refused"
+ln mnt/a.txt mnt/.cairn-staged-hard 2>/dev/null && fail "hardlink with reserved prefix accepted" \
+    || say "hardlink with reserved prefix refused"
+mv mnt/a.txt mnt/.cairn-staged-moved 2>/dev/null && fail "rename to reserved prefix accepted" \
+    || say "rename to reserved prefix refused"
+[ -f mnt/a.txt ] && say "refused rename left the source intact" \
+    || fail "refused rename consumed the source"
+echo ok > mnt/.CAIRN-STAGED-ok && say "case-different prefix is allowed" \
+    || fail "case-different prefix was refused"
+rm -f mnt/.CAIRN-STAGED-ok
+
+echo "== reserved prefix from a backup source =="
+RESDB="res.db"; db_clean "$RESDB"
+mkdir -p "$W/res_src"; echo "payload" > "$W/res_src/.cairn-staged-from-source"
+"$BIN" "$RESDB" init >/dev/null
+if "$BIN" "$RESDB" backup "$W/res_src" / >"$W/res_backup.log" 2>&1; then
+    fail "backup accepted a source name with the reserved prefix"
+else
+    say "backup refused a source name with the reserved prefix"
+fi
+"$BIN" "$RESDB" verify >/dev/null 2>&1 \
+    && say "archive stays verifiable after the reserved-name skip" \
+    || fail "verify failed after the reserved-name skip"
 
 echo "== rollback guard (archive is mounted) =="
 if "$BIN" sym.db snapshot rollback 1 --i-accept-non-atomic >"$W/guard.log" 2>&1; then
@@ -387,7 +417,8 @@ mnt sym.db || die "mount after rollback"
 [ "$(cat mnt/a.txt)" = "state A" ] && say "rollback restored old content" || fail "rollback content wrong"
 [ ! -e mnt/b.txt ] && say "post-snapshot file gone after rollback" || fail "post-snapshot file survived rollback"
 umnt || die "unmount"
-"$BIN" sym.db snapshot ls | grep -q "#1 s1" && say "snapshot history survived rollback" \
+SL_OUT=$("$BIN" sym.db snapshot ls 2>&1)
+echo "$SL_OUT" | grep -q "#1 s1" && say "snapshot history survived rollback" \
     || fail "snapshot history lost by rollback"
 
 echo "== snapshot diff =="
@@ -461,19 +492,22 @@ echo "== append-only mode =="
     || say "snapshot rm refused"
 "$BIN" sym.db snapshot prune --keep-daily 1 >/dev/null 2>&1 && fail "snapshot prune succeeded on append-only archive" \
     || say "snapshot prune refused"
-"$BIN" sym.db status | grep -q "APPEND-ONLY" && say "status shows append-only" \
+AO_OUT=$("$BIN" sym.db status 2>&1)   # capture first: `status | grep -q` can kill
+                                       # the writer with EPIPE mid-output, breaking the check
+echo "$AO_OUT" | grep -q "APPEND-ONLY" && say "status shows append-only" \
     || fail "status does not show append-only"
 mnt sym.db || die "append-only mount"
 echo "still writable" > mnt/ao.txt
 [ "$(cat mnt/ao.txt)" = "still writable" ] && say "live tree still writable" || fail "append-only broke writes"
 umnt || die "unmount"
-# Rollback stays allowed: it auto-snapshots the current state first, so nothing is lost.
-"$BIN" sym.db snapshot rollback 1 --i-accept-non-atomic >/dev/null
-"$BIN" sym.db snapshot ls | grep -q "pre-rollback-" && say "rollback allowed + pre-rollback snapshot kept" \
-    || fail "pre-rollback snapshot missing"
-mnt sym.db || die "mount after append-only rollback"
-[ ! -e mnt/ao.txt ] && say "append-only rollback restored snapshot state" \
-    || fail "rollback did not restore snapshot state"
+# Rollback is REFUSED on an append-only archive: the destroy_gate treats it as
+# history mutation (the pre-destroy_gate behaviour auto-snapshotted first).
+"$BIN" sym.db snapshot rollback 1 --i-accept-non-atomic >/dev/null 2>&1 \
+    && fail "rollback succeeded on an append-only archive" \
+    || say "rollback refused on append-only"
+mnt sym.db || die "mount after append-only refusal"
+[ -e mnt/ao.txt ] && say "append-only state unchanged after refused rollback" \
+    || fail "append-only state mutated by a refused rollback"
 umnt || die "unmount"
 
 echo "== asymmetric (write-only) archive =="
@@ -796,7 +830,7 @@ GEN2="$(dirname "$BIN")/gen_keys"
 [ -x "$GEN2" ] || die "gen_keys not found"
 rm -f "$W"/priv.pem "$W"/pub.pem 2>/dev/null || true
 ( cd "$W" && "$GEN2" >/dev/null 2>&1 ) || die "gen_keys for writeonly"
-env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" --priv-key "$W/priv.pem" "$ASY2" init >/dev/null
+env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" --priv-key "$W/priv.pem" "$ASY2" init --allow-plaintext-index >/dev/null
 mkdir -p "$W/secret_src"; echo "secret content only priv can read" > "$W/secret_src/secret.txt"
 env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/pub.pem" --priv-key "$W/priv.pem" "$ASY2" backup "$W/secret_src" / >/dev/null 2>&1 || die "asym backup fail"
 # pub-only mount
@@ -1452,7 +1486,9 @@ head -c 1024 /dev/urandom > "$W/bb_pf_bin.txt"
 # CAIRN_PASSWORD env var
 export CAIRN_PASSWORD="env_pass_123"
 "$BIN" "$W/bb_envpw.db" init >/dev/null 2>&1 && say "CAIRN_PASSWORD env var accepted" || fail "env password failed"
-unset CAIRN_PASSWORD
+# restore the suite-wide password for the remaining sections (the old unset
+# left every later password-less init failing under set -e).
+export CAIRN_PASSWORD="e2e-smoke-pass"
 
 # --- Corruption / recovery ---
 echo "  [blackbox] corruption recovery"
@@ -1576,13 +1612,13 @@ if [ -x "$GEN_BB" ]; then
     "$BIN" "$W/$FKDB2" --pub-key "$W/bb_keys1/pub.pem" --priv-key "$W/bb_keys2/priv.pem" verify >/dev/null 2>&1 \
         && say "wrong priv key accepted (may fail at decrypt)" || say "wrong priv key rejected"
     NKDB2="bb_nk.db"; db_clean "$W/$NKDB2"
-    env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/bb_keys1/pub.pem" "$W/$NKDB2" init >/dev/null 2>&1
+    env -u CAIRN_PASSWORD "$BIN" --pub-key "$W/bb_keys1/pub.pem" "$W/$NKDB2" init --allow-plaintext-index >/dev/null 2>&1
     env -u CAIRN_PASSWORD "$BIN" "$W/$NKDB2" status >/dev/null 2>&1 \
         && fail "asymmetric archive opened without pub-key" || say "asymmetric archive requires pub-key"
     # Shamir roundtrip. NB: keys already exist in $W from the asym section, and
     # gen_keys REFUSES to overwrite an existing priv.pem (O_EXCL, by design) —
     # an unguarded call here dies silently under `set -e` and skips the rest of
-    # the suite (soak finding F-9).
+    # the suite (soak finding ).
     ( cd "$W" && "$GEN_BB" >/dev/null 2>&1 ) || true
     [ -f "$W/priv.pem" ] || die "no priv.pem for shamir roundtrip"
     # split writes share_N.bin (no bb_ prefix) and refuses to overwrite (O_EXCL);
@@ -1631,7 +1667,7 @@ for cmd in init backup mount extract check verify gc scrub status snapshot push 
     "$BIN" --help 2>/dev/null | grep -qi "$cmd" && say "help mentions '$cmd'" || note "help missing '$cmd'"
 done
 # NB: `cmd; RC=$?` does NOT survive `set -e` when cmd fails — the script dies
-# before the assignment (soak finding F-9c). Use `|| RC=$?`.
+# before the assignment (soak finding ). Use `|| RC=$?`.
 RC_BB=0; "$BIN" >/dev/null 2>&1 || RC_BB=$?
 [ "$RC_BB" != "0" ] && say "no-args exits non-zero" || note "no-args behavior"
 RC_BB2=0; "$BIN" nonexistent_command >/dev/null 2>&1 || RC_BB2=$?
@@ -1693,10 +1729,10 @@ rm -rf "$W/bb_ded_out"; mkdir "$W/bb_ded_out"
 "$BIN" "$W/$DEDDB2" extract "$W/bb_ded_out" >/dev/null 2>&1 || die "dedup extract"
 DCNT2=0; for i in $(seq 1 10); do [ "$(cat "$W/bb_ded_out/same_$i.txt" 2>/dev/null)" = "$DED_CONTENT" ] && DCNT2=$((DCNT2+1)); done
 [ "$DCNT2" = "10" ] && say "10 identical files all deduped and restorable" || fail "dedup: $DCNT2/10"
-# --disable-dedup — the flag was REMOVED from the CLI (FINDINGS F-6; decision:
+# --disable-dedup — the flag was REMOVED from the CLI (FINDINGS ; decision:
 # bring it back). The `|| true` on init swallowed the clap rejection and the
 # next line died on the missing archive. Gate on flag availability so
-# this check auto-reactivates the moment F-6 restores the flag.
+# this check auto-reactivates the moment restores the flag.
 if "$BIN" x.db init --help 2>/dev/null | grep -q -- "--disable-dedup"; then
     DDB3="bb_ded2.db"; db_clean "$W/$DDB3"
     "$BIN" "$W/$DDB3" init --disable-dedup >/dev/null 2>&1 || true
@@ -1741,7 +1777,7 @@ echo "  [blackbox] resource pressure"
 MANYDB2="bb_many.db"; db_clean "$W/$MANYDB2"
 MANY2SRC="$W/bb_many_src"; mkdir -p "$MANY2SRC"
 # seq -w yields zero-padded strings ("0008") which printf %d parses as OCTAL →
-# error → set -e death (soak finding F-9g). The padded string needs no reformat.
+# error → set -e death (soak finding ). The padded string needs no reformat.
 for i in $(seq -w 1 1000); do printf "f%s" "$i" > "$MANY2SRC/f_$i.txt"; done
 "$BIN" "$W/$MANYDB2" init >/dev/null 2>&1
 "$BIN" "$W/$MANYDB2" backup "$MANY2SRC" / >/dev/null 2>&1 || die "backup 1000 small files"

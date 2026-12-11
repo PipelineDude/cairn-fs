@@ -1,4 +1,4 @@
-//! P2 #31: raid10 partial-shard FACTS at this HEAD (regression pins, not
+//! raid10 partial-shard FACTS at this HEAD (regression pins, not
 //! findings). "raid10" here is a mirror-PAIR topology: each chunk is placed on
 //! exactly one pair `(2*p, 2*p+1)` with `p = (stable_hash_index(hash, n) / 2)
 //! % (n/2)` (see `build_raid_shards` / the fetch path in cairn-store lib.rs).
@@ -15,7 +15,7 @@
 //!   returns the blake3-verified payload from the surviving member.
 //!
 //! The "dead shard" is an opendal `Fs` backend rooted at a REGULAR FILE (same
-//! trick as l03_failing_backend): every write under it fails for any POSIX
+//! trick as failing_backend): every write under it fails for any POSIX
 //! user — unlike a chmod 0555 dir, it is also honest when tests run as root.
 #![cfg(feature = "cloud-storage")]
 

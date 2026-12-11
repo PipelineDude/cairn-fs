@@ -15,10 +15,26 @@ async fn setup_engine() -> (CairnEngine, TempDir) {
     let priv_path = temp_dir.path().join("priv.pem");
 
     // Generate keys
-    use age::secrecy::ExposeSecret;
-    let identity = age::x25519::Identity::generate();
-    let priv_key_val = identity.to_string().expose_secret().to_string();
-    let pub_key_str = identity.to_public().to_string();
+
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
 
     std::fs::write(&pub_path, pub_key_str).unwrap();
     std::fs::write(&priv_path, priv_key_val).unwrap();
@@ -107,6 +123,43 @@ async fn test_mkdir_and_readdir() {
     let entries = engine.readdir(req, 1, 0, 0).await.unwrap();
     let found = entries.iter().find(|e| e.name == dir_name);
     assert!(found.is_some(), "testdir should be in readdir results");
+}
+
+#[tokio::test]
+async fn unlink_flushes_pending_buffer_before_deleting() {
+    let (engine, _dir) = setup_engine().await;
+    let req = Request::default();
+
+    let name = OsString::from("unlink-buffered.bin");
+    let reply = engine
+        .mknod(req.clone(), 1, &name, 0o644, 0)
+        .await
+        .unwrap();
+    let ino = reply.attr.ino;
+    let payload = vec![0x5a_u8; 64 * 1024];
+    engine
+        .write(req.clone(), ino, 0, 0, &payload, 0, 0)
+        .await
+        .unwrap();
+
+    // unlink must drain the pending write buffer and delete the inode under
+    // one per-inode lock; no incomplete marker or restorable ghost may stay.
+    engine.unlink(req.clone(), 1, &name).await.unwrap();
+    assert!(
+        engine
+            .db
+            .list_regular_files()
+            .unwrap()
+            .iter()
+            .all(|(i, _)| *i != ino),
+        "unlinked inode must be gone from the index"
+    );
+    assert!(
+        engine.db.list_incomplete_files().unwrap().is_empty(),
+        "unlink must not leave an incomplete marker"
+    );
+    let (ok, bad, _) = engine.verify_all().await.unwrap();
+    assert_eq!((ok, bad), (0, 0), "no files may remain after the unlink");
 }
 
 #[tokio::test]

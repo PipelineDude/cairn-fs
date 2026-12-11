@@ -544,7 +544,7 @@ pub struct CryptoCtx {
     /// one per unique chunk key.
     kek: parking_lot::Mutex<Option<zeroize::Zeroizing<[u8; 32]>>>,
     /// Freshly generated KEK envelope awaiting persistence (see [`Self::wrapped_kek`]).
-    /// P2 #32: a Mutex (like every other secret here) so `zeroize_keys()` can
+    /// a Mutex (like every other secret here) so `zeroize_keys()` can
     /// scrub it; the getter clones the small envelope.
     pending_wrapped_kek: parking_lot::Mutex<Option<zeroize::Zeroizing<Vec<u8>>>>,
     comp_level: i32,
@@ -863,7 +863,7 @@ impl CryptoCtx {
         *self.priv_key.lock() = None;
         *self.dedup_secret.lock() = None;
         *self.kek.lock() = None;
-        // P2 #32: the pending KEK envelope is a secret too — without this,
+        // the pending KEK envelope is a secret too — without this,
         // zeroize_keys() left the fresh wrapped-KEK blob in RAM after
         // shutdown. Assigning None drops the Zeroizing, which zeroes it.
         *self.pending_wrapped_kek.lock() = None;
@@ -882,7 +882,7 @@ impl CryptoCtx {
     /// Re-wrap an already-sealed chunk-key record under the archive's own key.
     /// Shared-dedup stores keep the DOMAIN-wrapped record in the index; re-wrapping
     /// at write time means an archive can still decrypt its own chunks after the
-    /// domain secret is lost or rotated (fleet review 2026-11-29, P0 #3).
+    /// domain secret is lost or rotated.
     pub fn rewrap_sealed_record_with_archive_key(&self, sealed_record: &[u8]) -> Result<Vec<u8>> {
         self.encrypt_blob(sealed_record)
     }
@@ -1918,7 +1918,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decrypted.as_slice(), plaintext);
-        // ...and the domain wrap decrypts the same object as well.
+        // .and the domain wrap decrypts the same object as well.
         let record = unwrap_with_domain_key(&sealed.domain_wrapped_key, &domain_key).unwrap();
         let via_domain = ctx
             .decrypt_chunk_shared_record(

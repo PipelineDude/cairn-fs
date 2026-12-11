@@ -1028,7 +1028,7 @@ enum Commands {
     },
     /// Verify every file can be fully restored (read + decrypt all chunks).
     /// Proves restorability of *indexed* files — not that no inventory entry
-    /// was deleted (no whole-archive signature; see THREAT_MODEL / HOSTILE audit).
+    /// was deleted (no whole-archive signature; see THREAT_MODEL).
     Verify {
         /// Bypass local chunk cache; read only from cloud backends.
         #[arg(long)]
@@ -1122,7 +1122,7 @@ enum Commands {
         /// After a successful backup, copy the SQLCipher index (`.db`) to PATH.
         /// PATH may be a directory (timestamped file) or a file. Same as env
         /// `CAIRN_INDEX_BACKUP`. Index is the map SPOF — **copy it**, do not try
-        /// to rebuild from chunks (OPERATING / HOSTILE audit).
+        /// to rebuild from chunks (OPERATING).
         #[arg(long, value_name = "PATH")]
         index_backup: Option<String>,
         /// With `--index-backup DIR`, keep only the newest N timestamped copies
@@ -1396,7 +1396,7 @@ async fn main() -> Result<()> {
         Some("error" | "ERROR") => tracing::Level::ERROR,
         _ => tracing::Level::INFO,
     };
-    // P2 #25: logs go to stderr so stdout stays machine-readable for
+    // logs go to stderr so stdout stays machine-readable for
     // `cairn <db> --json ... | jq` (WARN/INFO previously polluted stdout).
     tracing_subscriber::fmt()
         .with_max_level(level)
@@ -1442,7 +1442,7 @@ async fn main() -> Result<()> {
     // EXCLUSIVE: any command that mutates the archive or replaces the DB file
     // (backup, gc, init --force, snapshot create/rm/prune/rollback, push, …).
     // OPERATING claims single-writer; previously only rollback took EXCL and two
-    // concurrent backups could both exit 0 (H21). Held for process lifetime.
+    // concurrent backups could both exit 0 (). Held for process lifetime.
     #[cfg(unix)]
     let _archive_lock = {
         use std::os::fd::AsRawFd;
@@ -1454,7 +1454,7 @@ async fn main() -> Result<()> {
             .write(true)
             .mode(0o600)
             .open(&lock_path)?;
-        // P2 #25: scrub / shared-gc / shared-dedup destroy all mutate the
+        // scrub / shared-gc / shared-dedup destroy all mutate the
         // archive (repair chunks / reclaim domain content / drop pins), so they
         // must hold the EXCL lock too — two concurrent gc/scrub/destroy would
         // otherwise race. (Gc/Backup/... already did.) flock on a fresh fd from
@@ -1715,7 +1715,7 @@ async fn main() -> Result<()> {
             // SQLCipher index is plaintext (stock-sqlite3-readable metadata); a
             // forgotten CAIRN_PASSWORD must ERROR, not silently ship cleartext.
             // The loud warning stays for the explicit opt-in path.
-            // P2 #25: a low CAIRN_KDF_ITER only waives the weak-password gate
+            // a low CAIRN_KDF_ITER only waives the weak-password gate
             // below, never the password requirement — a passwordless archive is
             // still plaintext-metadata and must refuse (or explicit
             // --allow-plaintext-index). throwaway_kdf is kept only in the
@@ -2644,7 +2644,7 @@ async fn main() -> Result<()> {
         _ => {}
     }
 
-    // P2 #25: a rate limit of 0 MB/s is not a real ceiling — leaky-bucket with
+    // a rate limit of 0 MB/s is not a real ceiling — leaky-bucket with
     // capacity 0 never refills a token, so acquire() would wait forever and
     // hang the whole backup/daemon. Treat 0 as "unlimited" and skip the limiter.
     let rate_limiter = current_upload_speed
@@ -3263,7 +3263,7 @@ async fn main() -> Result<()> {
                     anyhow::bail!("Snapshot #{id} not found (see `snapshot ls`)");
                 }
                 let deleted = db.delete_snapshot(*id)?;
-                // Pattern gate P-008: runtime check, not debug_assert. The
+                // Runtime check, not debug_assert. The
                 // existence probe above can race with a concurrent `snapshot rm`
                 // on another host; report instead of silently no-op-ing.
                 if deleted.is_none() {
@@ -3307,7 +3307,7 @@ async fn main() -> Result<()> {
                 println!("Saved current state as snapshot '{pre_name}'.");
 
                 // Offline safety copy of the live DB *before* the file swap
-                //. If the rename window is interrupted, restore from this
+                // If the rename window is interrupted, restore from this
                 // sibling file manually.
                 let bak_path = format!("{}.pre-rollback.bak", args.archive);
                 db.wal_checkpoint_truncate()?;
@@ -3472,17 +3472,17 @@ async fn main() -> Result<()> {
 
                 // Restore both snapshots to temp files
                 let archive_dir = archive_parent_dir(&args.archive);
-                // P2 #25: RAII temp files — on a panic/crash mid-restore the main
-                // .tmp file is auto-deleted (was a manual std::fs::remove_file
+                // RAII temp files — on a panic/crash mid-restore the main
+                // tmp file is auto-deleted (was a manual std::fs::remove_file
                 // below that leaked on crash). Prefix keeps the name unpredictable
                 // (matching the old OsRng-entropy behaviour); sidecars still get
                 // removed explicitly below.
                 let tmp_from = tempfile::Builder::new()
                     .prefix("diff_from.tmp")
-                    .make_in(&archive_dir, |_p| Ok(()))?; /* P2 #25: RAII — auto-deletes on drop */
+                    .make_in(&archive_dir, |_p| Ok(()))?; /* RAII — auto-deletes on drop */
                 let tmp_to = tempfile::Builder::new()
                     .prefix("diff_to.tmp")
-                    .make_in(&archive_dir, |_p| Ok(()))?; /* P2 #25: RAII — auto-deletes on drop */
+                    .make_in(&archive_dir, |_p| Ok(()))?; /* RAII — auto-deletes on drop */
                 let _ = std::fs::OpenOptions::new()
                     .write(true)
                     .truncate(true)
@@ -3655,7 +3655,7 @@ async fn main() -> Result<()> {
                     );
                 }
 
-                // P2 #25: TempPath (above) auto-deletes the main .tmp on drop;
+                // TempPath (above) auto-deletes the main .tmp on drop;
                 // only the -wal/-shm sidecars need explicit removal here.
                 remove_db_files(tmp_from.path().to_str().expect("utf8 path"), false);
                 remove_db_files(tmp_to.path().to_str().expect("utf8 path"), false);
@@ -3792,7 +3792,7 @@ async fn main() -> Result<()> {
                     println!("shared-gc[{domain_id}]: dropped {dropped} link(s) of holder {hid}");
                 }
             }
-            // P1 #11: this archive is alive RIGHT NOW — refresh its domain
+            // this archive is alive RIGHT NOW — refresh its domain
             // heartbeat before judging any ages, so its own holder links are
             // never penalised for idleness.
             if let Ok(Some(hid)) = db.get_config("dedup_holder_id") {
@@ -4217,7 +4217,7 @@ async fn main() -> Result<()> {
         } => {
             // #3: Mount specific snapshot — restore snapshot to temp file and mount that
             let archive_dir = archive_parent_dir(&args.archive);
-            // P2 #25: a snapshot mount must be read-only unless the operator
+            // a snapshot mount must be read-only unless the operator
             // explicitly asked for read-write. RW writes hit the (now-detached)
             // snapshot temp DB and corrupt the snapshot; it would fail later
             // anyway, so warn and force it now. `read_only` is clap's &bool, so
@@ -4308,7 +4308,7 @@ async fn main() -> Result<()> {
                 let mut mount_handle = session.mount_with_unprivileged(fs, mountpoint).await?;
 
                 // Graceful shutdown: unmount on SIGINT (Ctrl+C) and SIGTERM
-                // (P2 #25) so chunk write-buffers flush cleanly instead of being
+                // () so chunk write-buffers flush cleanly instead of being
                 // killed mid-write. Uses fuse3's native unmount instead of
                 // shelling out to fusermount, so it works even if fusermount is
                 // not installed.
@@ -4399,6 +4399,20 @@ async fn main() -> Result<()> {
             let start = std::time::Instant::now();
             warn_if_low_disk(&cache_dir_base);
             tracing::info!("Starting direct backup of {} to {}", source, dest);
+            // Sweep staging garbage from a previously killed backup: staged
+            // names are only valid for the duration of one backup run, and the
+            // archive flock guarantees no other backup is live right now.
+            if !*dry_run && !*estimate {
+                let db = engine.db.clone();
+                match tokio::task::spawn_blocking(move || db.delete_staged_files()).await {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(n)) => tracing::info!(
+                        "backup: removed {n} stale staged file(s) from a previously interrupted run"
+                    ),
+                    Ok(Err(e)) => tracing::warn!("backup: staged-file sweep failed: {e}"),
+                    Err(e) => tracing::warn!("backup: staged-file sweep task failed: {e}"),
+                }
+            }
             let mut path_to_ino: std::collections::HashMap<std::path::PathBuf, u64> =
                 std::collections::HashMap::new();
             // Hardlink preservation: maps a source (dev, inode) to the archive
@@ -4621,7 +4635,7 @@ async fn main() -> Result<()> {
                     progress.inc(1);
                     continue;
                 };
-                // P2 #25: a missing parent inode was a silent continue — the
+                // a missing parent inode was a silent continue — the
                 // file vanished from the archive with no record. Log loudly and
                 // count it (non-zero exit) so the operator sees the gap.
                 let parent_ino = match path_to_ino.get(parent) {
@@ -4638,6 +4652,19 @@ async fn main() -> Result<()> {
                 };
 
                 let file_name = entry.file_name();
+                // The internal staging prefix is reserved: storing a source
+                // entry under such a name would make it indistinguishable from
+                // a killed backup's copy-on-write temporary (hidden from verify
+                // and swept by delete_staged_files on the next run).
+                if file_name.to_string_lossy().starts_with(".cairn-staged-") {
+                    tracing::error!(
+                        "backup: refusing {:?}: the .cairn-staged-* name prefix is reserved for internal staging",
+                        entry.path()
+                    );
+                    backup_failures += 1;
+                    progress.inc(1);
+                    continue;
+                }
                 let metadata = match entry.metadata() {
                     Ok(m) => m,
                     // a file we cannot stat is a file we cannot back up — log it
@@ -4728,7 +4755,7 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    // P0#2 fix (fleet review 2026-11-29): copy-on-write staging.
+                    // copy-on-write staging.
                     // Reusing the existing inode required `truncate_inode(0)`
                     // before writing (flush_range's read-modify-write cannot
                     // decrypt the previous version's chunks on a public-key-only
@@ -4754,7 +4781,10 @@ async fn main() -> Result<()> {
                             .map(|d| d.as_nanos())
                             .unwrap_or(0)
                     );
-                    // Sweep a staged name left by a previously killed backup.
+                    // Defensive: a same-name leftover can only exist if a
+                    // previous run reused this exact pid+nanos name (practically
+                    // impossible); stale names from other runs are removed by
+                    // delete_staged_files() at backup start.
                     let _ = engine
                         .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
                         .await;
@@ -4788,7 +4818,7 @@ async fn main() -> Result<()> {
                     // fast-path, then blake3 content fingerprint to catch same-size
                     // edits that mtime cannot detect).
                     if *incremental {
-                        // P0#2: the unchanged-file check must consult the
+                        // the unchanged-file check must consult the
                         // PREVIOUS archive inode (staged inode is always empty).
                         if let Some(prev_ino) = existing_ino {
                             if let Ok(Some(inode_info)) = {
@@ -4868,7 +4898,7 @@ async fn main() -> Result<()> {
                         match tokio::fs::read(path).await {
                             Ok(data) => {
                                 // Inline files bypass the chunk write path, so the
-                                // H09 digest must be derived here from the plaintext.
+                                // digest must be derived here from the plaintext.
                                 // Without it, snapshots cannot bind inline files and a
                                 // public-key-only host cannot recompute the digest.
                                 let digest = {
@@ -5034,7 +5064,7 @@ async fn main() -> Result<()> {
                                     progress.inc(1);
                                     continue;
                                 }
-                                // P0#2: the write target is a FRESH staged inode with no
+                                // the write target is a FRESH staged inode with no
                                 // previous chunks, so flush_range never read-modify-writes
                                 // old (undecryptable on pub-only hosts) data. The clear is
                                 // kept only as a no-op safety net.
@@ -5146,7 +5176,35 @@ async fn main() -> Result<()> {
                                     progress.inc(1);
                                     continue;
                                 }
-                                // P0#2: fully written and size-finalized — atomically
+                                // Finalize the recorded size BEFORE the swap. Do NOT use
+                                // truncate_inode here: it clears inline_data unconditionally,
+                                // which would destroy a small file that `flush_range` inlined
+                                // (INLINE_THRESHOLD) but whose configured `inline_max_size`
+                                // forced it through the chunk path. The chunks are already in
+                                // place (and inline is already cleared by replace_file_chunks);
+                                // only the size field needs updating.
+                                //
+                                // Ordering: a crash after this update but before the rename
+                                // leaves only the hidden staged inode (swept on the next run)
+                                // while the real name still points at the previous version —
+                                // never a visible file whose recorded size is still 0.
+                                if let Err(e) = engine.db.update_inode_size(inode, offset) {
+                                    tracing::error!(
+                                        "backup: failed to finalize (size) {:?}: {} — NOT fully backed up (staged copy dropped)",
+                                        path,
+                                        e
+                                    );
+                                    let _ = engine
+                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
+                                        .await;
+                                    if metadata.nlink() > 1 {
+                                        hardlink_map.remove(&hl_key);
+                                    }
+                                    backup_failures += 1;
+                                    progress.inc(1);
+                                    continue;
+                                }
+                                // fully written and size-finalized — atomically
                                 // swap the staged name into the real name. This drops
                                 // the old dentry (nlink-- ; the previous version's
                                 // content is freed ONLY when its last name disappears,
@@ -5167,11 +5225,7 @@ async fn main() -> Result<()> {
                                         path
                                     );
                                     let _ = engine
-                                        .unlink(
-                                            req.clone(),
-                                            parent_ino,
-                                            std::ffi::OsStr::new(&staged_name),
-                                        )
+                                        .unlink(req.clone(), parent_ino, std::ffi::OsStr::new(&staged_name))
                                         .await;
                                     if metadata.nlink() > 1 {
                                         hardlink_map.remove(&hl_key);
@@ -5179,43 +5233,6 @@ async fn main() -> Result<()> {
                                     backup_failures += 1;
                                     progress.inc(1);
                                     continue;
-                                }
-                                // Finalize the recorded size. Do NOT use truncate_inode here:
-                                // it clears inline_data unconditionally, which would destroy a small
-                                // file that `flush_range` inlined (INLINE_THRESHOLD) but whose
-                                // configured `inline_max_size` forced it through the chunk path.
-                                // The chunks are already in place (and inline is already cleared by
-                                // replace_file_chunks); only the size field needs updating.
-                                if let Err(e) = engine.db.update_inode_size(inode, offset) {
-                                    tracing::error!(
-                                        "backup: failed to finalize (size) {:?}: {} — NOT fully backed up (staged copy dropped)",
-                                        path,
-                                        e
-                                    );
-                                    let _ = engine
-                                        .unlink(
-                                            req.clone(),
-                                            parent_ino,
-                                            std::ffi::OsStr::new(&staged_name),
-                                        )
-                                        .await;
-                                    if metadata.nlink() > 1 {
-                                        hardlink_map.remove(&hl_key);
-                                    }
-                                    backup_failures += 1;
-                                    progress.inc(1);
-                                    continue;
-                                }
-                                // The write path demoted the content digest (rebind_layout
-                                // on the size finalize); a host holding the private key can
-                                // rebind the read-based digest NOW. A public-key-only host
-                                // cannot — the file stays pending (designed), never a
-                                // backup failure.
-                                if let Err(e) = engine.store_file_digest(inode).await {
-                                    tracing::debug!(
-                                        "backup: digest bind unavailable for {path:?}: {e} — \
-                                         content digest stays pending"
-                                    );
                                 }
                                 // file is fully written + finalized — clear the marker.
                                 if let Err(e) = engine.db.clear_file_incomplete(inode) {
@@ -5429,7 +5446,7 @@ async fn main() -> Result<()> {
                 },
             );
 
-            // P1 (fleet review 2026-11-29, Qwen38#1): do NOT publish the index
+            // P1: do NOT publish the index
             // to the cloud here. The end-of-command drain below can still fail
             // to upload some chunks this fresh index references — and on drain
             // failure it deliberately skips its own index sync. Publishing now

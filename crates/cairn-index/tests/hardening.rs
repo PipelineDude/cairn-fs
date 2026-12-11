@@ -1,5 +1,5 @@
 //! P2 hardening: overflow-safe GC grace period, plaintext_hash index,
-//! busy_timeout from DbTuning (regressions for P2 #22, #29a, #29h).
+//! busy_timeout from DbTuning (regressions for , #29a, #29h).
 
 use cairn_index::{Db, DbTuning};
 

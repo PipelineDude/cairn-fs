@@ -194,7 +194,7 @@ fn cmd_combine(args: &[String]) -> Res {
         .into());
     }
 
-    // P1 hardening (fleet review 2026-11-29): a repeated x-coordinate — a
+    // P1 hardening: a repeated x-coordinate — a
     // tampered or duplicated share set — drives Shamir into DEGENERATE
     // interpolation, which in blahaj may silently return a WRONG secret instead
     // of erroring. Reject repeated x before recovery.

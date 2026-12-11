@@ -712,13 +712,17 @@ dependencies = [
  "dashmap 6.2.1",
  "fastcdc",
  "futures",
+ "hex",
+ "ml-kem",
  "opendal",
+ "rand 0.8.8",
  "reed-solomon-erasure",
  "secrecy",
  "tempfile",
  "tokio",
  "tokio-test",
  "tracing",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -745,6 +749,7 @@ dependencies = [
  "libc",
  "lru 0.18.5",
  "lz4_flex",
+ "ml-kem",
  "opendal",
  "parking_lot 0.12.5",
  "proptest",
@@ -755,6 +760,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "x25519-dalek",
  "zeroize",
  "zstd",
 ]

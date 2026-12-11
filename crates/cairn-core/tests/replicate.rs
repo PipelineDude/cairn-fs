@@ -1,4 +1,4 @@
-// H13b: resumable read-write replica repair (object-then-store, verified-only
+// resumable read-write replica repair (object-then-store, verified-only
 // sources; no false success when no healthy source exists).
 #![cfg(feature = "cloud-storage")]
 
@@ -6,7 +6,6 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use age::secrecy::ExposeSecret;
 use cairn_core::types::*;
 use cairn_core::{BackupStats, CairnEngine};
 use cairn_index::Db;
@@ -19,9 +18,25 @@ async fn setup_engine() -> (CairnEngine, TempDir, opendal::Operator, opendal::Op
     let temp_dir = tempfile::tempdir().unwrap();
     let pub_path = temp_dir.path().join("pub.pem");
     let priv_path = temp_dir.path().join("priv.pem");
-    let identity = age::x25519::Identity::generate();
-    let priv_key_val = identity.to_string().expose_secret().to_string();
-    let pub_key_str = identity.to_public().to_string();
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     std::fs::write(&pub_path, pub_key_str).unwrap();
     std::fs::write(&priv_path, priv_key_val).unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -172,7 +187,7 @@ async fn repair_fixes_missing_and_corrupt_replicas_and_idles_when_healthy() {
 
 #[tokio::test]
 async fn repair_and_audit_refuse_non_replica_layouts_before_writing() {
-    // BF-04.8: whole-replica repair/audit is only sound for raid1/fallback.
+    // whole-replica repair/audit is only sound for raid1/fallback.
     // raid5/6 store shards (a whole-ciphertext write would corrupt the
     // stripe); raid0/10 legitimately keep only 1/2 of N copies, so the loop
     // would amplify replicas (repair) or report healthy backends as missing

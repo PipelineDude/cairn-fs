@@ -3,22 +3,39 @@
 //! Tests are written against the public API of `cairn_cdc::Chunker` without depending on
 //! cloud-storage features where possible (to avoid needing S3/GCS backends).
 
-use age::secrecy::ExposeSecret;
 use std::sync::Arc;
 
 /// Minimal setup: create a CryptoCtx with dedup disabled so we can test chunking logic
 /// without requiring a real database or cloud store.
 fn make_crypto_ctx() -> Arc<cairn_seal::CryptoCtx> {
-    let identity = age::x25519::Identity::generate();
+    // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+    // legacy age-X25519 path was removed).
+    use ml_kem::{EncodedSizeUser, KemCore};
+    use rand::RngCore;
+    let mut hy_rng = rand::rngs::OsRng;
+    let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+    let mut hy_xs = [0u8; 32];
+    hy_rng.fill_bytes(&mut hy_xs);
+    let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let priv_key_val = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xs),
+        hex::encode(hy_dk.as_bytes().as_slice())
+    );
+    let pub_key_str = format!(
+        "cairn-pq-v1\n{}\n{}\n",
+        hex::encode(hy_xp),
+        hex::encode(hy_ek.as_bytes().as_slice())
+    );
     let id_path = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(
         id_path.path(),
-        identity.to_string().expose_secret().as_bytes(),
+        priv_key_val.as_bytes(),
     )
     .unwrap();
 
     let pub_path = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(pub_path.path(), identity.to_public().to_string().as_bytes()).unwrap();
+    std::fs::write(pub_path.path(), pub_key_str.as_bytes()).unwrap();
 
     Arc::new(
         cairn_seal::CryptoCtx::new(
@@ -206,15 +223,33 @@ fn dedup_identical_inputs_produce_same_key() {
     // builds its own context with dedup ENABLED (the fixture's random secret
     // is created once and cloned, so both runs share the same equality domain).
     let crypto = {
-        let identity = age::x25519::Identity::generate();
+        // Hybrid ML-KEM-768 + X25519 keypair (mirrors gen_keys::cmd_gen; the
+        // legacy age-X25519 path was removed).
+        use ml_kem::{EncodedSizeUser, KemCore};
+        use rand::RngCore;
+        let mut hy_rng = rand::rngs::OsRng;
+        let (hy_dk, hy_ek) = ml_kem::MlKem768::generate(&mut hy_rng);
+        let mut hy_xs = [0u8; 32];
+        hy_rng.fill_bytes(&mut hy_xs);
+        let hy_xp = x25519_dalek::x25519(hy_xs, x25519_dalek::X25519_BASEPOINT_BYTES);
+        let priv_key_val = format!(
+            "cairn-pq-v1\n{}\n{}\n",
+            hex::encode(hy_xs),
+            hex::encode(hy_dk.as_bytes().as_slice())
+        );
+        let pub_key_str = format!(
+            "cairn-pq-v1\n{}\n{}\n",
+            hex::encode(hy_xp),
+            hex::encode(hy_ek.as_bytes().as_slice())
+        );
         let id_path = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             id_path.path(),
-            identity.to_string().expose_secret().as_bytes(),
+            priv_key_val.as_bytes(),
         )
         .unwrap();
         let pub_path = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(pub_path.path(), identity.to_public().to_string().as_bytes()).unwrap();
+        std::fs::write(pub_path.path(), pub_key_str.as_bytes()).unwrap();
         Arc::new(
             cairn_seal::CryptoCtx::new(
                 pub_path.path().to_str().unwrap(),
